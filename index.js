@@ -1033,7 +1033,8 @@ En preparar_mensaje_paciente usá estos campos:
 - fecha_desde / fecha_hasta: SOLO si el doctor explícitamente indicó un rango de fechas como restricción (ej: "entre el 20 y el 30 de noviembre"). NO los pases si el doctor dijo "lo antes posible" o no especificó fechas — en ese caso dejá esos campos vacíos para que el paciente pueda pedir otras fechas libremente.
 
 El template que se envía al paciente es exactamente:
-"Hola [nombre]! El doctor me pidió coordinarte un turno para tu [motivo]. Tengo estas opciones disponibles:\n[opciones]\n¿Alguna te queda bien? Respondeme acá y lo agendo 😊"
+"Hola [nombre]! Te escribe Mía, la asistente del [consultorio]. El doctor me pidió coordinarte un turno para tu [motivo]. Tengo estas opciones disponibles:\n\n[opciones]\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias."
+El nombre del consultorio lo completa el sistema; no hace falta pasarlo.
 
 Hablá de forma directa y profesional. No necesitás ser formal con el doctor, podés ser conciso.`;
 }
@@ -1111,7 +1112,7 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           const nombreConsultorio = nombreProfesional();
           let textoEnviado;
           if (await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", [nombre_paciente, nombreConsultorio, motivo, opcionesSanitized], perfilEnvio)) {
-            textoEnviado = `Hola ${nombre_paciente}! Te escribe Mía, la asistente del ${nombreConsultorio}. El doctor me pidió coordinarte un turno para tu ${motivo}. Tengo estas opciones disponibles:\n\n${opcionesSanitized}\n\n¿Alguna te queda bien? Respondeme acá y lo agendo 😊`;
+            textoEnviado = `Hola ${nombre_paciente}! Te escribe Mía, la asistente del ${nombreConsultorio}. El doctor me pidió coordinarte un turno para tu ${motivo}. Tengo estas opciones disponibles:\n\n${opcionesSanitized}\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias.`;
           } else {
             console.log("[admin-mia] coordinacion_turno_v2 no disponible, usando coordinacion_turno");
             await sendWhatsAppTemplate(telefono, "coordinacion_turno", [nombre_paciente, motivo, opcionesSanitized], perfilEnvio);
