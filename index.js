@@ -1105,7 +1105,10 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           const perfilEnvio = await db.getActiveProfile(consultorio_id).catch(() => null);
           const opcionesSanitized = (opciones || msgPaciente).replace(/[\n\r\t]+/g, " | ").replace(/ {5,}/g, "    ").trim();
           // v2 incluye el nombre del consultorio; mientras Meta no lo apruebe, cae al template original
-          const nombreConsultorio = (await db.getConsultorio(consultorio_id).catch(() => null))?.nombre || "consultorio";
+          const buscarConsultorio = id => id ? db.getConsultorio(id).catch(e => { console.error(`[admin-mia] getConsultorio(${id}) falló:`, e.message); return null; }) : null;
+          const consultorioDb = (await buscarConsultorio(consultorio_id)) || (await buscarConsultorio(senderUser?.consultorio_id));
+          const nombreConsultorio = consultorioDb?.nombre || "consultorio";
+          console.log(`[admin-mia] nombre consultorio: "${nombreConsultorio}" (consultorio_id=${consultorio_id}, del usuario=${senderUser?.consultorio_id}, encontrado id=${consultorioDb?.id})`);
           let textoEnviado;
           if (await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", [nombre_paciente, nombreConsultorio, motivo, opcionesSanitized], perfilEnvio)) {
             textoEnviado = `Hola ${nombre_paciente}! Te escribe Mía, la asistente del ${nombreConsultorio}. El doctor me pidió coordinarte un turno para tu ${motivo}. Tengo estas opciones disponibles:\n\n${opcionesSanitized}\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias.`;
