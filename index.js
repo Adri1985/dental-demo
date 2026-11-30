@@ -639,6 +639,11 @@ app.get("/admin/team", authMiddleware, async (req, res) => {
 // ─────────────────────────────────────────────
 //  WEBHOOK WHATSAPP
 // ─────────────────────────────────────────────
+// Commit que está corriendo (Render define RENDER_GIT_COMMIT en cada deploy)
+app.get("/version", (req, res) => {
+  res.json({ commit: (process.env.RENDER_GIT_COMMIT || "desconocido").slice(0, 7) });
+});
+
 app.get("/webhook", async (req, res) => {
   const { "hub.mode": mode, "hub.verify_token": token, "hub.challenge": challenge } = req.query;
   const perfil = await getPerfilActivo();
