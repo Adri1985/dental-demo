@@ -204,7 +204,7 @@ async function sendWhatsAppTemplate(to, templateName, params, perfil = null, idi
       components: [{
         type: "body",
         // Meta rechaza parámetros con saltos de línea, tabs o muchos espacios seguidos
-        parameters: params.map(p => ({ type: "text", text: String(p ?? "").replace(/[\r\n\t\v\f\u2028\u2029]+/g, " ").replace(/\s{2,}/g, " ").trim() })),
+        parameters: params.map(p => ({ type: "text", text: String(p ?? "").replace(/(\\[nrt])+/g, " ").replace(/[\r\n\t\v\f\u2028\u2029]+/g, " ").replace(/\s{2,}/g, " ").trim() })),
       }],
     },
   };
@@ -1109,7 +1109,8 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           console.log(`[admin-mia] preparar_mensaje_paciente — rango guardado: ${fecha_desde} → ${fecha_hasta}`);
           const ts = new Date().toISOString();
           const perfilEnvio = await db.getActiveProfile(consultorio_id).catch(() => null);
-          const opcionesSanitized = (opciones || msgPaciente).replace(/[\n\r\t]+/g, " | ").replace(/ {5,}/g, "    ").trim();
+          // El modelo a veces escribe "\n" como texto literal (barra + n) en vez de un salto real
+          const opcionesSanitized = (opciones || msgPaciente).replace(/(\\[nrt])+/g, " | ").replace(/[\n\r\t]+/g, " | ").replace(/ {5,}/g, "    ").trim();
           // v2 incluye el nombre del consultorio; mientras Meta no lo apruebe, cae al template original
           const buscarConsultorio = id => id ? db.getConsultorio(id).catch(e => { console.error(`[admin-mia] getConsultorio(${id}) falló:`, e.message); return null; }) : null;
           // Mismo criterio que el header del panel: el consultorio del usuario en la base
