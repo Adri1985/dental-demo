@@ -203,7 +203,8 @@ async function sendWhatsAppTemplate(to, templateName, params, perfil = null, idi
       language: { code: idioma },
       components: [{
         type: "body",
-        parameters: params.map(p => ({ type: "text", text: p })),
+        // Meta rechaza parámetros con saltos de línea, tabs o muchos espacios seguidos
+        parameters: params.map(p => ({ type: "text", text: String(p ?? "").replace(/[\r\n\t\v\f\u2028\u2029]+/g, " ").replace(/\s{2,}/g, " ").trim() })),
       }],
     },
   };
@@ -213,7 +214,7 @@ async function sendWhatsAppTemplate(to, templateName, params, perfil = null, idi
     body: JSON.stringify(body),
   });
   const respText = await resp.text();
-  if (!resp.ok) console.error(`[wa-template] Meta respondió ${resp.status}:`, respText);
+  if (!resp.ok) console.error(`[wa-template] Meta respondió ${resp.status} (template=${templateName}, idioma=${idioma}, params=${JSON.stringify(body.template.components[0].parameters.map(x => x.text))}):`, respText);
   else console.log(`[wa-template] OK (${resp.status}) template=${templateName} → ${destinatario}`);
   return resp.ok;
 }
@@ -1118,8 +1119,7 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           // coordinacion_turno_v2 se creó en Meta con idioma inglés (el texto es en español)
           const paramsV2 = [nombre_paciente, nombreConsultorio, motivo, opcionesSanitized];
           let textoEnviado;
-          if (await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", paramsV2, perfilEnvio, "en_US")
-           || await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", paramsV2, perfilEnvio, "en")) {
+          if (await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", paramsV2, perfilEnvio, "en")) {
             textoEnviado = `Hola ${nombre_paciente}! Te escribe Mía, la asistente del ${nombreConsultorio}. El doctor me pidió coordinarte un turno para tu ${motivo}. Tengo estas opciones disponibles:\n\n${opcionesSanitized}\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias.`;
           } else {
             console.log("[admin-mia] coordinacion_turno_v2 no disponible, usando coordinacion_turno");
