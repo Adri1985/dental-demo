@@ -188,7 +188,7 @@ async function sendWhatsAppMessage(to, text, perfil = null) {
   else console.log(`[wa-send] OK (${resp.status}):`, body.slice(0, 200));
 }
 
-async function sendWhatsAppTemplate(to, templateName, params, perfil = null) {
+async function sendWhatsAppTemplate(to, templateName, params, perfil = null, idioma = "es_AR") {
   const p       = perfil || await getPerfilActivo();
   const token   = p?.whatsapp_token           || process.env.WHATSAPP_TOKEN;
   const phoneId = p?.whatsapp_phone_number_id || process.env.WHATSAPP_PHONE_NUMBER_ID;
@@ -200,7 +200,7 @@ async function sendWhatsAppTemplate(to, templateName, params, perfil = null) {
     type: "template",
     template: {
       name: templateName,
-      language: { code: "es_AR" },
+      language: { code: idioma },
       components: [{
         type: "body",
         parameters: params.map(p => ({ type: "text", text: p })),
@@ -1115,13 +1115,16 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           const consultorioDb = (await buscarConsultorio(senderUser?.consultorio_id)) || (await buscarConsultorio(consultorio_id));
           const nombreConsultorio = consultorioDb?.nombre || "consultorio";
           console.log(`[admin-mia] nombre consultorio: "${nombreConsultorio}" (consultorio_id=${consultorio_id}, del usuario=${senderUser?.consultorio_id}, encontrado id=${consultorioDb?.id})`);
+          // coordinacion_turno_v2 se creó en Meta con idioma inglés (el texto es en español)
+          const paramsV2 = [nombre_paciente, nombreConsultorio, motivo, opcionesSanitized];
           let textoEnviado;
-          if (await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", [nombre_paciente, nombreConsultorio, motivo, opcionesSanitized], perfilEnvio)) {
+          if (await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", paramsV2, perfilEnvio, "en_US")
+           || await sendWhatsAppTemplate(telefono, "coordinacion_turno_v2", paramsV2, perfilEnvio, "en")) {
             textoEnviado = `Hola ${nombre_paciente}! Te escribe Mía, la asistente del ${nombreConsultorio}. El doctor me pidió coordinarte un turno para tu ${motivo}. Tengo estas opciones disponibles:\n\n${opcionesSanitized}\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias.`;
           } else {
             console.log("[admin-mia] coordinacion_turno_v2 no disponible, usando coordinacion_turno");
             await sendWhatsAppTemplate(telefono, "coordinacion_turno", [nombre_paciente, motivo, opcionesSanitized], perfilEnvio);
-            textoEnviado = msgPaciente;
+            textoEnviado = `Hola ${nombre_paciente}! El doctor me pidió coordinarte un turno para tu ${motivo}. Tengo estas opciones disponibles:\n${opcionesSanitized}\n¿Alguna te queda bien? Respondeme acá y lo agendo 😊`;
           }
           // Limpiar historia del paciente: cada coordinación nueva arranca sin contexto viejo
           await db.saveClaudeHistory(telefono, []).catch(() => {});
