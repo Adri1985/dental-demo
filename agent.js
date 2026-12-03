@@ -19,13 +19,16 @@ function buildPracticasText(practicas, cfg = {}) {
   let lista = practicas && practicas.length > 0 ? practicas : config.practicas;
   const duracionControl = parseInt(cfg.control_rutina_duracion) || 30;
   const yaIncluyeControl = lista.some(p => p.nombre.toLowerCase().includes("control de rutina") || p.nombre.toLowerCase().includes("control rutina"));
-  if (!yaIncluyeControl) lista = [{ nombre: "Control de rutina", duracion_min: duracionControl, precio: 0 }, ...lista];
+  // El control de rutina toma el "Precio base de la consulta" del panel
+  if (!yaIncluyeControl) lista = [{ nombre: "Control de rutina", duracion_min: duracionControl, precio: parseInt(cfg.precio_consulta) || 0 }, ...lista];
   return lista.map(p => {
-    const precio = parseInt(p.precio) || 50;
+    const precio = parseInt(p.precio) || 0;
     const esUSD = p.moneda === 'USD';
-    const precioStr = esUSD
-      ? `USD ${precio.toLocaleString("es-AR")}`
-      : `$${precio.toLocaleString("es-AR")}`;
+    const precioStr = precio <= 0
+      ? "valor no cargado (si el paciente pregunta, decile que el valor se lo confirma el consultorio; NO inventes un precio)"
+      : esUSD
+        ? `USD ${precio.toLocaleString("es-AR")}`
+        : `$${precio.toLocaleString("es-AR")}`;
     let texto = `- ${p.nombre}: ${p.duracion_min || p.duracion} min, ${precioStr}`;
     if (p.requiere) texto += `\n  → REQUIERE: ${Array.isArray(p.requiere) ? p.requiere.join(", ") : p.requiere}`;
     return texto;
@@ -51,7 +54,7 @@ function buildCoberturasText(coberturas) {
   }).join("\n");
 }
 
-function buildKnowledgeBase(cfg = {}, practicas = [], coberturas = []) {
+function buildKnowledgeBase(cfg = {}, practicas = [], coberturas = [], nombreConsultorio = "") {
   const pol = config.politica;
 
   // Flujos desde DB o fallback hardcoded
@@ -76,7 +79,7 @@ function buildKnowledgeBase(cfg = {}, practicas = [], coberturas = []) {
 
   return `
 CONSULTORIO:
-- Nombre: ${config.consultorio.nombre}
+- Nombre: ${nombreConsultorio || config.consultorio.nombre}
 ${config.consultorio.direccion ? `- Dirección: ${config.consultorio.direccion}` : ""}
 ${bienvenida}
 PROFESIONALES Y HORARIOS:
@@ -134,7 +137,7 @@ const ESTILOS = {
 // ─────────────────────────────────────────────
 //  SYSTEM PROMPT
 // ─────────────────────────────────────────────
-const getSystemPrompt = (cfg = {}, practicas = [], coberturas = [], perfilPaciente = "") => {
+const getSystemPrompt = (cfg = {}, practicas = [], coberturas = [], perfilPaciente = "", nombreConsultorio = "") => {
   const ahora = new Date().toLocaleString("es-AR", {
     timeZone: "America/Argentina/Buenos_Aires",
     weekday: "long", year: "numeric", month: "long",
@@ -150,8 +153,9 @@ const getSystemPrompt = (cfg = {}, practicas = [], coberturas = [], perfilPacien
 La fecha y hora actual en Argentina es: ${ahora}.
 Usá siempre esta fecha como referencia para buscar turnos. Nunca uses fechas de 2024 o 2025.
 
-Sos ${asistente}, la asistente del consultorio de ${profesional}.
+Sos ${asistente}, la asistente del ${nombreConsultorio || `consultorio de ${profesional}`}.
 ${estilo}
+Cuando nombres al profesional o al consultorio, usá siempre "${nombreConsultorio || profesional}". El campo profesional_id de las herramientas es un código interno: nunca lo menciones ni lo uses como nombre.
 
 Escribís mensajes cortos, nunca parrafotes largos.
 No usás listas con guiones ni bullets. Escribís en texto plano, como en una conversación real.
@@ -207,7 +211,7 @@ REGLAS DE CANCELACIÓN Y REAGENDAMIENTO — MUY IMPORTANTE:
 - Si create_appointment falla, NO cancelar el turno original. Avisar al paciente y ofrecer otro horario.
 - NUNCA respondas "no tenés turnos" sin antes haber llamado a get_patient_appointments. Si la tool devuelve lista vacía, ahí sí podés decirlo.
 
-${buildKnowledgeBase(cfg, practicas, coberturas)}
+${buildKnowledgeBase(cfg, practicas, coberturas, nombreConsultorio)}
 ${perfilPaciente ? `\n${perfilPaciente}` : ""}
 `;
 };

@@ -272,6 +272,23 @@ async function initDB() {
   await pool.query(`ALTER TABLE pending_tasks ADD COLUMN IF NOT EXISTS opciones TEXT`)
     .catch(e => console.log("[db] migracion opciones:", e.message));
 
+  // Historial de conversaciones del equipo con Mía (coordinaciones)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS admin_mia_log (
+      id                SERIAL PRIMARY KEY,
+      consultorio_id    INTEGER,
+      canal             TEXT,
+      usuario           TEXT,
+      mensaje           TEXT,
+      respuesta         TEXT,
+      acciones          JSONB DEFAULT '[]'::jsonb,
+      pending_task_id   INTEGER,
+      telefono_paciente TEXT,
+      created_at        TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_mia_log_created ON admin_mia_log(created_at DESC);
+  `).catch(e => console.log("[db] migracion admin_mia_log:", e.message));
+
   await migrarEnvAPerfil().catch(e => console.log("[migration] error:", e.message));
 
   console.log("[db] tablas listas (PostgreSQL)");
@@ -471,7 +488,7 @@ async function updatePatientData(telefono, { nombre, dni, obra_social }) {
   if (!USE_DB) {
     const p = store.patients[telefono];
     if (!p) return null;
-    if (nombre) p.nombre = nombre;
+    if (nombre && (!p.nombre || p.nombre === "Paciente")) p.nombre = nombre;
     if (dni) p.dni = dni;
     if (obra_social) p.obra_social = obra_social;
     p.updated_at = new Date().toISOString();
@@ -479,7 +496,7 @@ async function updatePatientData(telefono, { nombre, dni, obra_social }) {
   }
   const { rows } = await pool.query(`
     UPDATE patients SET
-      nombre      = CASE WHEN nombre IS NULL OR nombre = '' THEN COALESCE($1, nombre) ELSE nombre END,
+      nombre      = CASE WHEN nombre IS NULL OR nombre = '' OR nombre = 'Paciente' THEN COALESCE($1, nombre) ELSE nombre END,
       dni         = CASE WHEN dni IS NULL OR dni = '' THEN COALESCE($2, dni) ELSE dni END,
       obra_social = CASE WHEN obra_social IS NULL OR obra_social = '' THEN COALESCE($3, obra_social) ELSE obra_social END,
       updated_at  = NOW()
@@ -568,6 +585,34 @@ async function getPendingTasksNeedingReview(consultorio_id = 1) {
      WHERE p.consultorio_id = $1 AND pt.status = 'needs_doctor'
      ORDER BY pt.updated_at DESC`,
     [consultorio_id]
+  );
+  return rows;
+}
+
+async function addAdminMiaLog({ consultorio_id, canal, usuario, mensaje, respuesta, acciones, pending_task_id, telefono_paciente }) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    `INSERT INTO admin_mia_log (consultorio_id, canal, usuario, mensaje, respuesta, acciones, pending_task_id, telefono_paciente)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+    [consultorio_id || null, canal || null, usuario || null, mensaje || null, respuesta || null,
+     JSON.stringify(acciones || []), pending_task_id || null, telefono_paciente || null]
+  );
+  return rows[0];
+}
+
+// Historial del equipo con Mía, con el estado actual de la coordinación que generó cada mensaje
+async function getAdminMiaLog(consultorio_id, limit = 200) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT l.*, pt.status AS coordinacion_status, pt.motivo AS coordinacion_motivo,
+            pt.opciones AS coordinacion_opciones, p.nombre AS nombre_paciente
+     FROM admin_mia_log l
+     LEFT JOIN pending_tasks pt ON pt.id = l.pending_task_id
+     LEFT JOIN patients p ON p.telefono = l.telefono_paciente
+     WHERE l.consultorio_id = $1
+     ORDER BY l.created_at DESC
+     LIMIT $2`,
+    [consultorio_id, limit]
   );
   return rows;
 }
@@ -769,7 +814,7 @@ async function createPractica({ nombre, duracion_min, precio, moneda, requiere, 
   const { rows } = await pool.query(
     `INSERT INTO practicas (nombre, duracion_min, precio, moneda, requiere, para_agente, para_turno_directo)
      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-    [nombre, duracion_min || 30, precio != null ? parseInt(precio) : 50,
+    [nombre, duracion_min || 30, parseInt(precio) || 0,
      moneda === 'USD' ? 'USD' : 'ARS', requiere || null,
      para_agente !== false, para_turno_directo !== false]
   );
@@ -783,7 +828,7 @@ async function updatePractica(id, campos) {
   let i = 1;
   if (campos.nombre             !== undefined) { sets.push(`nombre = $${i++}`);            vals.push(campos.nombre); }
   if (campos.duracion_min       !== undefined) { sets.push(`duracion_min = $${i++}`);      vals.push(campos.duracion_min); }
-  if (campos.precio             !== undefined) { sets.push(`precio = $${i++}`);            vals.push(parseInt(campos.precio) || 50); }
+  if (campos.precio             !== undefined) { sets.push(`precio = $${i++}`);            vals.push(parseInt(campos.precio) || 0); }
   if (campos.requiere           !== undefined) { sets.push(`requiere = $${i++}`);           vals.push(campos.requiere || null); }
   if (campos.para_agente        !== undefined) { sets.push(`para_agente = $${i++}`);       vals.push(campos.para_agente); }
   if (campos.para_turno_directo !== undefined) { sets.push(`para_turno_directo = $${i++}`); vals.push(campos.para_turno_directo); }
@@ -979,6 +1024,8 @@ module.exports = {
   initDB,
   // pending tasks
   createPendingTask, getPendingTask, updatePendingTaskStatus, getPendingTasksNeedingReview,
+  // historial del equipo con Mía
+  addAdminMiaLog, getAdminMiaLog,
   // vcf import + patient update
   bulkImportPatients, updatePatientFull,
   // auth
