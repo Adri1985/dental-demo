@@ -9,7 +9,7 @@ const Anthropic = require("@anthropic-ai/sdk");
 const {
   checkAvailability, createAppointment, cancelAppointment,
   findPatientByIdentifier, getPatientAppointments, getAppointmentsByDay,
-  getRegisteredPatientsInRange, createBlockEvent, getAvailableSlotsInRange,
+  getRegisteredPatientsInRange, createBlockEvent, getAvailableSlotsInRange, validarHorarioAtencion,
 } = require("./calendar");
 const { google } = require("googleapis");
 const { getSystemPrompt, TOOLS, config } = require("./agent");
@@ -325,12 +325,29 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       if (!opts.coordinacionDoctor && (!patient?.nombre || patient.nombre === "Paciente")) {
         return { error: "Falta el nombre del paciente que está escribiendo. Pedíselo y guardalo con save_patient_data antes de agendar. Solo podés agendar turnos para la persona que te escribe." };
       }
+      // El turno tiene que caer dentro del horario de atención del panel (mismas reglas que la búsqueda)
+      const fueraDeHorario = validarHorarioAtencion(input.fecha_hora, input.duracion_minutos, {
+        manana_desde: cfg.horario_manana_desde, manana_hasta: cfg.horario_manana_hasta,
+        tarde_desde:  cfg.horario_tarde_desde,  tarde_hasta:  cfg.horario_tarde_hasta,
+      });
+      if (fueraDeHorario) {
+        console.warn(`[agent] create_appointment fuera de horario — ${telefono}: ${input.fecha_hora} (${fueraDeHorario})`);
+        return { error: `${fueraDeHorario} No agendes este horario: buscá con check_availability y ofrecé solo los horarios que devuelve, usando su campo "label".` };
+      }
+      // Reprogramación: solo se puede reemplazar un turno propio del paciente
+      let turnoAReemplazar = null;
+      if (input.reemplaza_event_id) {
+        const propios = await getPatientAppointments(telefono, null, creds);
+        turnoAReemplazar = propios.find(t => t.event_id === input.reemplaza_event_id) || null;
+        if (!turnoAReemplazar) return { error: "El turno indicado en reemplaza_event_id no es de este paciente. Usá get_patient_appointments para obtener el event_id correcto." };
+      }
       const resultado = await createAppointment({
         fecha_hora:           input.fecha_hora,
         tipo_practica:        input.tipo_practica,
         duracion_minutos:     input.duracion_minutos,
         profesional_id:       input.profesional_id,
         creds,
+        excluir_event_id:     turnoAReemplazar?.event_id,
         paciente_nombre:      patient?.nombre || "Paciente",
         paciente_telefono:    telefono,
         paciente_dni:         patient.dni,
@@ -348,7 +365,25 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
           console.log(`[agent] pending_task ${task.id} → completed (turno ${resultado.event_id})`);
         }
         const aNombre = patient?.nombre || "el paciente";
-        return { ...resultado, a_nombre_de: aNombre, nota: `El turno quedó a nombre de ${aNombre}, la persona que te escribe. Confirmáselo a ella, no a otra persona.` };
+        // Reprogramación: el turno nuevo ya existe, recién ahora se cancela el anterior
+        let reemplazo = {};
+        if (turnoAReemplazar) {
+          try {
+            await cancelAppointment({ event_id: turnoAReemplazar.event_id, creds });
+            reemplazo = { turno_anterior_cancelado: turnoAReemplazar.label };
+            console.log(`[agent] reprogramación — ${telefono}: cancelado ${turnoAReemplazar.event_id} (${turnoAReemplazar.label})`);
+          } catch (e) {
+            console.error(`[agent] reprogramación — no se pudo cancelar ${turnoAReemplazar.event_id}:`, e.message);
+            reemplazo = { aviso: `El turno nuevo quedó agendado, pero no se pudo cancelar el anterior (${turnoAReemplazar.label}). Avisale al paciente que el consultorio lo va a revisar.` };
+          }
+        }
+        return { ...resultado, ...reemplazo, a_nombre_de: aNombre, nota: `El turno quedó a nombre de ${aNombre}, la persona que te escribe. Confirmáselo a ella, no a otra persona.` };
+      }
+      if (resultado?.ok === false) {
+        const guia = resultado.conflicto_propio
+          ? " Si el paciente quiere mover ese turno, volvé a llamar a create_appointment con reemplaza_event_id (event_id de get_patient_appointments)."
+          : " Buscá otro horario con check_availability. No le digas al paciente que otro lo tomó: decile simplemente que ese horario no está disponible.";
+        return { ...resultado, error: resultado.error + guia };
       }
       return resultado;
     }

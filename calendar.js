@@ -124,6 +124,36 @@ function parseHora(txt, fallback) {
   return { h, m: min };
 }
 
+// Mismo instante, escrito en hora Argentina (UTC-3 fijo): 2026-12-03T14:30:00-03:00
+function isoArgentina(dt) {
+  return new Date(dt.getTime() - 3 * 60 * 60 * 1000).toISOString().slice(0, 19) + "-03:00";
+}
+
+// Valida que un turno caiga dentro del horario de atención con las mismas reglas que
+// checkAvailability: lunes a viernes y el turno completo dentro de una franja del panel.
+// Devuelve null si es válido, o el motivo si no.
+function validarHorarioAtencion(fecha_hora, duracion_minutos, horarios) {
+  const conOffset = /Z|[+-]\d{2}:?\d{2}$/.test(fecha_hora) ? fecha_hora : String(fecha_hora).replace(" ", "T") + "-03:00";
+  const inicio = new Date(conOffset);
+  if (isNaN(inicio)) return "La fecha y hora del turno no es válida.";
+  const local = new Date(inicio.getTime() - 3 * 60 * 60 * 1000); // campos UTC = hora AR
+  const dow = local.getUTCDay();
+  const hhmm = d => `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+  if (dow < 1 || dow > 5) return "El consultorio atiende de lunes a viernes.";
+  const minIni = local.getUTCHours() * 60 + local.getUTCMinutes();
+  const minFin = minIni + (parseInt(duracion_minutos) || 30);
+  const mIni = parseHora(horarios?.manana_desde, { h: 9,  m: 30 });
+  const mFin = parseHora(horarios?.manana_hasta, { h: 13, m: 0  });
+  const tIni = parseHora(horarios?.tarde_desde,  { h: 14, m: 0  });
+  const tFin = parseHora(horarios?.tarde_hasta,  { h: 17, m: 0  });
+  const franjas = [[mIni, mFin], [tIni, tFin]]
+    .map(([a, b]) => [a.h * 60 + a.m, b.h * 60 + b.m])
+    .filter(([a, b]) => a < b);
+  if (franjas.some(([a, b]) => minIni >= a && minFin <= b)) return null;
+  const txt = franjas.map(([a, b]) => `${String(Math.floor(a / 60)).padStart(2, "0")}:${String(a % 60).padStart(2, "0")} a ${String(Math.floor(b / 60)).padStart(2, "0")}:${String(b % 60).padStart(2, "0")}`).join(" y ");
+  return `Las ${hhmm(local)} (hora Argentina) está fuera del horario de atención (${txt}).`;
+}
+
 /**
  * Busca slots libres en el calendario del Dr. Diego.
  * Usa Date en timezone Argentina via Intl para evitar bugs de offset.
@@ -246,7 +276,8 @@ async function checkAvailability({ fecha_desde, fecha_hasta, duracion_minutos, e
 
           if (!hayConflicto) {
             slots.push({
-              inicio: slotStart.toISOString(),
+              // En hora Argentina: si el modelo lee este campo, la hora mostrada es la correcta
+              inicio: isoArgentina(slotStart),
               label: slotStart.toLocaleString("es-AR", {
                 weekday: "long", day: "numeric", month: "long",
                 hour: "2-digit", minute: "2-digit",
@@ -299,7 +330,7 @@ async function checkAvailability({ fecha_desde, fecha_hasta, duracion_minutos, e
  * Crea un evento con todos los datos del paciente en la descripción.
  * Esto permite reconstruir el perfil después de un reinicio.
  */
-async function createAppointment({ paciente_nombre, paciente_telefono, paciente_dni, paciente_obra_social, fecha_hora, tipo_practica, duracion_minutos, creds }) {
+async function createAppointment({ paciente_nombre, paciente_telefono, paciente_dni, paciente_obra_social, fecha_hora, tipo_practica, duracion_minutos, creds, excluir_event_id }) {
   const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
   const auth = getAuthClient(sa);
   const calendar = google.calendar({ version: "v3", auth });
@@ -321,16 +352,22 @@ async function createAppointment({ paciente_nombre, paciente_telefono, paciente_
     singleEvents: true,
   });
 
-  const conflicto = (busyData.items || []).some((ev) => {
+  // El turno que se está reprogramando no cuenta como conflicto
+  const conflicto = (busyData.items || []).find((ev) => {
+    if (excluir_event_id && ev.id === excluir_event_id) return false;
     const evStart = new Date(ev.start.dateTime || ev.start.date);
     const evEnd   = new Date(ev.end.dateTime   || ev.end.date);
     return start < evEnd && end > evStart;
   });
 
   if (conflicto) {
+    const esPropio = paciente_telefono && (conflicto.description || "").includes(`Teléfono: ${paciente_telefono}`);
     return {
       ok: false,
-      error: "El horario ya fue tomado por otro paciente mientras confirmabas. Buscá otro disponible.",
+      conflicto_propio: !!esPropio,
+      error: esPropio
+        ? "Ese horario choca con un turno que este mismo paciente ya tiene a esa hora."
+        : "Ese horario ya está ocupado en la agenda.",
     };
   }
   // ────────────────────────────────────────────────────────────────
@@ -528,4 +565,5 @@ module.exports = {
   getRegisteredPatientsInRange,
   createBlockEvent,
   getAvailableSlotsInRange,
+  validarHorarioAtencion,
 };

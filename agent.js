@@ -205,10 +205,9 @@ REGLAS DE CANCELACIÓN Y REAGENDAMIENTO — MUY IMPORTANTE:
   2. Buscar disponibilidad con check_availability
   3. Ofrecerle opciones al paciente
   4. Esperar que el paciente CONFIRME el nuevo horario
-  5. Crear el nuevo turno con create_appointment
-  6. Solo si create_appointment devuelve ok=true, cancelar el turno anterior con cancel_appointment usando el event_id del paso 1
-  7. NUNCA cancelar antes de que el nuevo turno esté confirmado y creado exitosamente
-- Si create_appointment falla, NO cancelar el turno original. Avisar al paciente y ofrecer otro horario.
+  5. Crear el nuevo turno con create_appointment pasando reemplaza_event_id con el event_id del paso 1. El sistema cancela solo el turno anterior cuando el nuevo quedó creado: NO llames a cancel_appointment para reagendar.
+  6. Si create_appointment falla, el turno original queda como estaba. Avisale al paciente y ofrecé otro horario.
+- Al ofrecer horarios, mostrá siempre el campo "label" de check_availability (ya está en hora Argentina). Nunca armes la hora a partir de otro campo ni inventes horarios que la búsqueda no devolvió.
 - NUNCA respondas "no tenés turnos" sin antes haber llamado a get_patient_appointments. Si la tool devuelve lista vacía, ahí sí podés decirlo.
 
 ${buildKnowledgeBase(cfg, practicas, coberturas, nombreConsultorio)}
@@ -245,7 +244,8 @@ const TOOLS = [
       properties: {
         profesional_id:       { type: "string", enum: buildProfesionalesEnum() },
         para_quien:           { type: "string", description: "Nombre de la persona para la que es el turno, según la conversación. Si es para quien escribe, su nombre." },
-        fecha_hora:          { type: "string", description: "Usar el campo 'inicio' exacto del slot devuelto por check_availability (ISO 8601 UTC). No reformatear ni reconstruir la fecha." },
+        fecha_hora:          { type: "string", description: "Usar el campo 'inicio' exacto del slot devuelto por check_availability (ISO 8601 en hora Argentina). No reformatear ni reconstruir la fecha." },
+        reemplaza_event_id:  { type: "string", description: "Solo al reagendar: event_id del turno actual del paciente (de get_patient_appointments). El sistema lo cancela automáticamente cuando el nuevo turno quedó creado." },
         tipo_practica:        { type: "string" },
         duracion_minutos:     { type: "number" },
       },
