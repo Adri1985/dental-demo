@@ -547,6 +547,13 @@ ${importanteCtx}`;
 
   console.log(`[agent] stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
 
+  const CONFIRMA_TURNO_RE = /(turno|cita)[^.?!\n]{0,60}(confirmad|agendad|reservad)|(confirmad|agendad|reservad)[^.?!\n]{0,40}\b(turno|cita)\b|qued(ó|o)\s+(confirmad|agendad|reservad)/i;
+  const NIEGA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr|qued|est[aá]|fue\s+posible)/i;
+  let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false;
+  let idxReintento = -1; // mensajes internos del reintento, que no se guardan en el historial
+
+  // Ronda 0: respuesta normal. Ronda 1 (solo si confirmó sin agendar): se le pide que agende.
+  for (let ronda = 0; ; ronda++) {
   while (response.stop_reason === "tool_use") {
     const toolResults = await Promise.all(
       response.content.filter(b => b.type === "tool_use").map(async block => {
@@ -592,8 +599,8 @@ ${importanteCtx}`;
     console.log(`[agent] (loop) stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
   }
 
-  let finalText = response.content.find(b => b.type === "text")?.text?.trim() || "";
-  let reescrito = false;
+  finalText = response.content.find(b => b.type === "text")?.text?.trim() || "";
+  reescrito = false;
 
   // El modelo a veces termina sin texto: se le pide la respuesta de nuevo, sin herramientas
   if (!finalText) {
@@ -612,12 +619,30 @@ ${importanteCtx}`;
   }
 
   // Mía no puede confirmar un turno que no se creó en este mensaje
-  const CONFIRMA_TURNO_RE = /(turno|cita)[^.?!\n]{0,60}(confirmad|agendad|reservad)|(confirmad|agendad|reservad)[^.?!\n]{0,40}\b(turno|cita)\b|qued(ó|o)\s+(confirmad|agendad|reservad)/i;
-  const NIEGA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr|qued|est[aá]|fue\s+posible)/i;
-  const afirmaTurno = CONFIRMA_TURNO_RE.test(finalText) && !NIEGA_RE.test(finalText) && turnosCreados === 0;
+  afirmaTurno = CONFIRMA_TURNO_RE.test(finalText) && !NIEGA_RE.test(finalText) && turnosCreados === 0;
   // Seguro: intentó agendar y falló. En coordinación del doctor, confirmar sin intentarlo también es falso.
   // Fuera de eso puede estar hablando de un turno existente: solo se deja registro.
-  const turnoFalso = afirmaTurno && (intentosAgendar > 0 || (!!pendingTask && !consultoTurnos));
+  turnoFalso = afirmaTurno && (intentosAgendar > 0 || (!!pendingTask && !consultoTurnos));
+
+  // Primera vez: antes de responderle al paciente, se le pide al modelo que agende de verdad
+  if (turnoFalso && ronda === 0) {
+    console.warn(`[agent] confirmó sin agendar (intentos=${intentosAgendar}) — se le pide que agende antes de responder | ${telefono}`);
+    idxReintento = claudeHistory.length;
+    claudeHistory.push({ role: "assistant", content: response.content });
+    claudeHistory.push({ role: "user", content: "[sistema, el paciente no ve este mensaje] Le dijiste al paciente que el turno está confirmado, pero todavía no está agendado en el sistema. Si el paciente ya eligió y confirmó un horario, llamá ahora a create_appointment con ese horario. Si no está claro qué horario eligió, preguntáselo. Nunca confirmes un turno que create_appointment no haya creado." });
+    response = await anthropic.messages.create({
+      model: claudeModel, max_tokens: 1024,
+      system: getSystemPrompt(cfg, practicas, coberturas, buildPatientContext(await db.getPatient(telefono) || patient, { coordinacionDoctor: !!pendingTask }), nombreConsultorio) + pendingCtx,
+      tools: TOOLS, messages: claudeHistory,
+    });
+    console.log(`[agent] (reintento) stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
+    continue;
+  }
+  break;
+  }
+  // El reintento es interno: se sacan del historial la confirmación falsa y el aviso del sistema
+  if (idxReintento >= 0) claudeHistory.splice(idxReintento, 2);
+
   if (afirmaTurno && !turnoFalso) console.warn(`[agent] posible confirmación sin agendar (no bloqueada) — ${telefono}: "${finalText.slice(0, 120)}"`);
   if (turnoFalso) {
     console.error(`[agent] CONFIRMACIÓN FALSA BLOQUEADA — ${telefono} | intentos=${intentosAgendar} creados=0 | texto: "${finalText.slice(0, 160)}"`);
@@ -1143,7 +1168,7 @@ const ADMIN_MIA_TOOLS = [
       properties: {
         telefono:        { type: "string", description: "Teléfono del paciente copiado EXACTAMENTE como lo devolvió buscar_paciente. Nunca lo escribas de memoria ni lo reformatees. Si no está registrado, el envío se rechaza." },
         nombre_paciente: { type: "string", description: "Nombre del paciente (para {{1}} del template)" },
-        motivo:          { type: "string", description: "Motivo del turno (para {{2}} del template, ej: 'control de implante')" },
+        motivo:          { type: "string", description: "Práctica o razón clínica del turno (para el template, ej: 'control de implante'). 'Urgente' no es un motivo: en ese caso usá la práctica que indicó el doctor o 'consulta'." },
         opciones:        { type: "string", description: "Lista de opciones de horario (para {{3}} del template, ej: '• Jue 14/8 a las 10:00\n• Vie 15/8 a las 09:30')" },
         mensaje:         { type: "string", description: "Texto completo del mensaje (para mostrar en el panel)" },
         fecha_desde:     { type: "string", description: "Fecha inicio del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" },
@@ -1164,11 +1189,12 @@ Cuando te pidan coordinar un turno para un paciente:
 2. Confirmá brevemente al doctor cuál es el paciente encontrado (nombre + teléfono)
 3. Consultá disponibilidad con ver_disponibilidad_rango:
    - Si el doctor especificó fechas → usá ese rango exacto
-   - Si NO especificó fechas (dijo "lo antes posible", "cuanto antes", o no dijo nada) → buscá desde hoy hasta 7 días adelante con sin_rango_explicito=true, SIN preguntarle al doctor. El sistema sigue buscando solo hasta encontrar turnos. NUNCA preguntes por el rango si no se especificó uno.
+   - Si NO especificó fechas (dijo "lo antes posible", "cuanto antes", "urgente", o no dijo nada) → buscá desde hoy hasta 7 días adelante con sin_rango_explicito=true, SIN preguntarle al doctor. El sistema sigue buscando solo hasta encontrar turnos. NUNCA preguntes por el rango si no se especificó uno.
 4. Si hay opciones disponibles → usá preparar_mensaje_paciente de inmediato y avisale al doctor que ya le enviaste las opciones al paciente. NO le mostrés las opciones al doctor ni esperés su confirmación.
 5. Si NO hay opciones disponibles → avisale al doctor que no encontraste turnos (en el rango que pidió, o en los próximos 365 días si no especificó rango) para que indique otro.
 
 En preparar_mensaje_paciente usá estos campos:
+- motivo: la práctica o razón clínica del turno (ej: "control", "limpieza", "control de implante"). Palabras como "urgente", "urgencia", "lo antes posible" o "cuanto antes" indican PRIORIDAD, no son el motivo: buscá desde hoy sin preguntar y, si el doctor no dijo una práctica, usá "consulta". Nunca pongas "urgencia" como motivo.
 - opciones: solo la lista de horarios con bullets (ej: "• Jue 14/8 a las 10:00 | • Vie 15/8 a las 09:30") — es el {{3}} del template, sin saltos de línea
 - mensaje: el texto completo del mensaje tal como lo verá el doctor en el panel
 - fecha_desde / fecha_hasta: SOLO si el doctor explícitamente indicó un rango de fechas como restricción (ej: "entre el 20 y el 30 de noviembre"). NO los pases si el doctor dijo "lo antes posible" o no especificó fechas — en ese caso dejá esos campos vacíos para que el paciente pueda pedir otras fechas libremente.
