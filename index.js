@@ -998,6 +998,31 @@ app.post("/patients", authMiddleware, async (req, res) => {
   }
 });
 
+app.delete("/patients/:telefono", authMiddleware, async (req, res) => {
+  try {
+    const borrado = await db.deletePatientCascade(req.params.telefono, consultorioDe(req));
+    if (!borrado) return res.status(404).json({ ok: false, error: "Paciente no encontrado" });
+    console.log(`[pacientes] ${req.params.telefono} eliminado por ${req.user.email}`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[DELETE /patients]", err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Elimina un turno de Google Calendar (el paciente no recibe aviso)
+app.delete("/appointments/:eventId", authMiddleware, async (req, res) => {
+  try {
+    const perfil = await getPerfilActivo(consultorioDe(req));
+    await cancelAppointment({ event_id: req.params.eventId, creds: credsCalendar(perfil) });
+    console.log(`[turnos] evento ${req.params.eventId} eliminado por ${req.user.email}`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[DELETE /appointments]", err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.put("/patients/:telefono", authMiddleware, async (req, res) => {
   try {
     const { nombre, telefono: newTel, obra_social, dni, is_active } = req.body;

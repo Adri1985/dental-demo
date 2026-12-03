@@ -173,6 +173,11 @@
     .pac-badge.bad { background: #3a2a2a; color: #e06060; border: 1px solid #5a3a3a; }
     .pac-edit-btn { background: none; border: 1px solid #2a3942; color: #8696a0; font-size: 11px; padding: 2px 7px; border-radius: 4px; cursor: pointer; }
     .pac-edit-btn:hover { color: #e9edef; border-color: #4a5962; }
+    .pac-del-btn { color: #e06060; border-color: #5a2a2a; }
+    .pac-del-btn:hover { color: #fff; background: #8a2a2a; border-color: #8a2a2a; }
+    .btn-del-turno { background: none; border: 1px solid #5a2a2a; color: #e06060; border-radius: 20px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .btn-del-turno:hover { background: #8a2a2a; color: #fff; border-color: #8a2a2a; }
+    .btn-del-turno:disabled { opacity: .5; cursor: default; }
     .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: #2a3942; color: #e9edef; font-size: 13px; padding: 10px 20px; border-radius: 20px; opacity: 0; transition: opacity 0.3s; pointer-events: none; z-index: 999; }
     .toast.show { opacity: 1; }
 
@@ -1871,6 +1876,7 @@
           </div>
           ${p.obra_social ? `<div style="font-size:11px;color:#8696a0;white-space:nowrap">${escHtml(p.obra_social)}</div>` : ""}
           <button class="pac-edit-btn" onclick='abrirEditPac(${JSON.stringify(p)})'>Editar</button>
+          <button class="pac-edit-btn pac-del-btn" data-tel="${encodeURIComponent(p.telefono)}" data-nombre="${encodeURIComponent(p.nombre || "")}" onclick="eliminarPaciente(this)">Eliminar</button>
         </div>
       `).join("");
       // Paginación
@@ -2511,11 +2517,40 @@
               ? `<button class="btn-recordatorio" id="btnRec_${t.id}" onclick="enviarRecordatorio('${escHtml(t.id)}','${escHtml(t.telefono)}','${escHtml(t.nombre||"")}','${escHtml(t.hora)}','${escHtml(t.practica||"")}','${turnosFechaActual}')">Recordatorio</button>`
               : `<button class="btn-recordatorio" disabled title="Sin teléfono">Sin tel.</button>`
             }
+            ${t.telefono ? `<button class="btn-del-turno" data-id="${encodeURIComponent(t.id)}" data-nombre="${encodeURIComponent(t.nombre || "")}" data-hora="${encodeURIComponent(t.hora || "")}" onclick="eliminarTurno(this)">Eliminar</button>` : ""}
           </div>
         </div>`).join("");
     } catch (e) {
       body.innerHTML = `<div class="turnos-empty" style="color:#ff6b6b">Error al cargar turnos. ¿Hay un calendario configurado?</div>`;
     }
+  }
+
+  async function eliminarPaciente(btn) {
+    const tel = decodeURIComponent(btn.dataset.tel), nombre = decodeURIComponent(btn.dataset.nombre) || tel;
+    if (!confirm(`¿Eliminar a ${nombre} (${tel})?\n\nSe borran su ficha, su conversación, el historial de Mía con este paciente y sus coordinaciones. Los turnos en Google Calendar NO se borran.\n\nNo se puede deshacer.`)) return;
+    btn.disabled = true;
+    try {
+      const r = await fetch(`${API}/patients/${encodeURIComponent(tel)}`, { method: "DELETE", headers: authH() });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { showToast(data.error || "No se pudo eliminar"); btn.disabled = false; return; }
+      showToast("Paciente eliminado");
+      if (selectedTel === tel) selectedTel = null;
+      cargarPacientes(1);
+      loadPatients();
+    } catch { showToast("Error de conexión"); btn.disabled = false; }
+  }
+
+  async function eliminarTurno(btn) {
+    const id = decodeURIComponent(btn.dataset.id), nombre = decodeURIComponent(btn.dataset.nombre) || "este paciente", hora = decodeURIComponent(btn.dataset.hora);
+    if (!confirm(`¿Eliminar el turno de ${nombre} a las ${hora}?\n\nSe borra de Google Calendar. El paciente NO recibe aviso: si corresponde, avisale vos.`)) return;
+    btn.disabled = true; btn.textContent = "Eliminando...";
+    try {
+      const r = await fetch(`${API}/appointments/${encodeURIComponent(id)}`, { method: "DELETE", headers: authH() });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { showToast(data.error || "No se pudo eliminar el turno"); btn.disabled = false; btn.textContent = "Eliminar"; return; }
+      document.getElementById(`tc_${id}`)?.remove();
+      showToast("Turno eliminado");
+    } catch { showToast("Error de conexión"); btn.disabled = false; btn.textContent = "Eliminar"; }
   }
 
   async function enviarRecordatorio(id, telefono, nombre, hora, practica, fecha) {

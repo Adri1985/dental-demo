@@ -589,6 +589,33 @@ async function getPendingTasksNeedingReview(consultorio_id = 1) {
   return rows;
 }
 
+// Borra al paciente y todo lo que cuelga de su teléfono, en una sola transacción.
+// No toca Google Calendar ni el historial del equipo con Mía.
+async function deletePatientCascade(telefono, consultorio_id) {
+  if (!USE_DB) {
+    const existia = !!store.patients[telefono];
+    delete store.patients[telefono]; delete store.messages[telefono]; delete store.claudeHistory[telefono];
+    return existia;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query("SELECT telefono FROM patients WHERE telefono = $1 AND consultorio_id = $2", [telefono, consultorio_id]);
+    if (!rows.length) { await client.query("ROLLBACK"); return false; }
+    await client.query("DELETE FROM messages       WHERE telefono = $1", [telefono]);
+    await client.query("DELETE FROM claude_history WHERE telefono = $1", [telefono]);
+    await client.query("DELETE FROM pending_tasks  WHERE telefono = $1", [telefono]);
+    await client.query("DELETE FROM patients       WHERE telefono = $1", [telefono]);
+    await client.query("COMMIT");
+    return true;
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 async function addAdminMiaLog({ consultorio_id, canal, usuario, mensaje, respuesta, acciones, pending_task_id, telefono_paciente }) {
   if (!USE_DB) return null;
   const { rows } = await pool.query(
@@ -1025,7 +1052,7 @@ module.exports = {
   // pending tasks
   createPendingTask, getPendingTask, updatePendingTaskStatus, getPendingTasksNeedingReview,
   // historial del equipo con Mía
-  addAdminMiaLog, getAdminMiaLog,
+  addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // vcf import + patient update
   bulkImportPatients, updatePatientFull,
   // auth
