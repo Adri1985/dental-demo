@@ -333,14 +333,14 @@
         <div style="font-size:16px;font-weight:600;color:#e9edef">Coordinaciones</div>
         <div style="font-size:12px;color:#8696a0;margin-top:2px">Todo lo que el equipo le pidió a Mía, qué hizo y cómo terminó cada coordinación</div>
       </div>
-      <select class="select" id="coordFiltro" onchange="renderCoordinaciones()" style="font-size:12px;padding:6px 8px">
+      <select class="select" id="coordFiltro" onchange="renderCoordinaciones()" style="font-size:12px;padding:6px 8px;width:auto;flex:0 0 auto">
         <option value="">Todas</option>
         <option value="con_envio">Con mensaje al paciente</option>
         <option value="errores">Con errores</option>
       </select>
       <button class="btn" style="font-size:12px;padding:6px 12px;border:1px solid #3a4952;color:#8696a0" onclick="cargarCoordinaciones()">Actualizar</button>
     </div>
-    <div id="coordLista" style="display:flex;flex-direction:column;gap:12px">
+    <div id="coordLista" style="display:flex;flex-direction:column;gap:2px">
       <div style="color:#8696a0;font-size:13px">Cargando…</div>
     </div>
   </div>
@@ -2424,34 +2424,45 @@
     if (filtro === "errores")   datos = datos.filter(l => (l.acciones || []).some(a => !a.ok));
     if (!datos.length) { cont.innerHTML = '<div style="color:#8696a0;font-size:13px">Todavía no hay conversaciones registradas.</div>'; return; }
 
+    // La API devuelve lo más nuevo primero; el chat se lee de arriba (viejo) hacia abajo (nuevo)
+    datos = [...datos].reverse();
+    const burbuja = "max-width:640px;padding:8px 11px;border-radius:8px;font-size:13px;line-height:1.45;color:#e9edef;word-break:break-word";
     let diaAnterior = "";
     cont.innerHTML = datos.map(l => {
       const f = new Date(l.created_at);
       const dia = f.toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "long", day: "numeric", month: "long" });
       const hora = f.toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour: "2-digit", minute: "2-digit" });
-      const sep = dia !== diaAnterior ? `<div style="font-size:12px;font-weight:600;color:#8696a0;text-transform:capitalize;margin-top:6px">${escHtml(dia)}</div>` : "";
+      const sep = dia !== diaAnterior
+        ? `<div style="align-self:center;font-size:11px;color:#8696a0;background:#1f2c34;padding:3px 10px;border-radius:10px;text-transform:capitalize;margin:10px 0 4px">${escHtml(dia)}</div>`
+        : "";
       diaAnterior = dia;
       const est = l.coordinacion_status ? COORD_ESTADOS[l.coordinacion_status] || { txt: l.coordinacion_status, bg: "#2a3942", fg: "#8696a0" } : null;
       const canal = l.canal === "whatsapp" ? "WhatsApp" : "Panel";
       const acciones = (l.acciones || []).map(a => `
-        <details style="font-size:12px;background:#111b21;border:1px solid ${a.ok ? "#2a3942" : "#6b2a2a"};border-radius:6px;padding:6px 8px">
-          <summary style="cursor:pointer;color:${a.ok ? "#c9d1d6" : "#ff9999"}">${a.ok ? "✓" : "✗"} ${escHtml(describirAccion(a))}</summary>
-          <div style="color:#8696a0;margin-top:6px;white-space:pre-wrap;word-break:break-word">${escHtml(a.resultado || "")}</div>
+        <details style="margin-left:14px;font-size:11.5px;color:${a.ok ? "#8696a0" : "#ff9999"}">
+          <summary style="cursor:pointer;list-style:none">${a.ok ? "↳" : "⚠"} ${escHtml(describirAccion(a))}</summary>
+          <div style="margin:4px 0 2px 14px;padding:6px 8px;background:#111b21;border-left:2px solid ${a.ok ? "#2a3942" : "#6b2a2a"};white-space:pre-wrap;color:#8696a0">${escHtml(a.resultado || "")}</div>
         </details>`).join("");
+      const paciente = l.nombre_paciente || l.telefono_paciente;
+      const resultado = paciente || est
+        ? `<div style="margin-left:14px;font-size:11.5px;color:#8696a0;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+             ${paciente ? `Paciente: <span style="color:#c9d1d6">${escHtml(paciente)}</span>` : ""}
+             ${est ? `<span style="background:${est.bg};color:${est.fg};padding:1px 8px;border-radius:10px;font-weight:600">${est.txt}</span>` : ""}
+           </div>`
+        : "";
       return `${sep}
-      <div style="background:#1f2c34;border:1px solid #2a3942;border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#8696a0">
-          <span style="color:#e9edef;font-weight:600">${escHtml(l.usuario || "")}</span>
-          <span style="background:#2a3942;padding:1px 7px;border-radius:10px">${canal}</span>
-          <span>${hora}</span>
-          ${l.nombre_paciente || l.telefono_paciente ? `<span style="margin-left:auto">Paciente: <span style="color:#e9edef">${escHtml(l.nombre_paciente || l.telefono_paciente)}</span></span>` : ""}
-          ${est ? `<span style="background:${est.bg};color:${est.fg};padding:2px 8px;border-radius:10px;font-weight:600">${est.txt}</span>` : ""}
-        </div>
-        <div style="align-self:flex-end;max-width:85%;background:#005c4b;color:#e9edef;padding:8px 10px;border-radius:8px;font-size:13px">${escHtml(l.mensaje || "")}</div>
-        ${acciones ? `<div style="display:flex;flex-direction:column;gap:4px">${acciones}</div>` : ""}
-        <div style="align-self:flex-start;max-width:85%;background:#202c33;color:#e9edef;padding:8px 10px;border-radius:8px;font-size:13px">${escHtml(l.respuesta || "(sin respuesta)")}</div>
+      <div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start;margin-bottom:10px">
+        <div style="font-size:11px;color:#8696a0">${escHtml(l.usuario || "")} · ${canal} · ${hora}</div>
+        <div style="${burbuja};background:#005c4b">${escHtml(l.mensaje || "")}</div>
+        ${acciones}
+        <div style="font-size:11px;color:#8696a0;margin-top:2px">Mía</div>
+        <div style="${burbuja};background:#202c33">${escHtml(l.respuesta || "(sin respuesta)")}</div>
+        ${resultado}
       </div>`;
     }).join("");
+    // Mostrar siempre lo último
+    const panel = document.getElementById("coordPanel");
+    panel.scrollTop = panel.scrollHeight;
   }
 
   function seleccionarFechaTurnos(cual) {
