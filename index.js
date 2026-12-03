@@ -491,7 +491,7 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
 
     const importanteCtx = tieneRango
       ? `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones, repetíselas exactamente como las ves arriba. Solo son válidas esas opciones — no ofrezcas ni busques otras. Si el paciente no puede en ninguna, usá notificar_doctor_rechazo y decile: "Perfecto, dejame consultarle al doctor si podemos hacerlo en otra fecha. ¡Gracias por avisarme!"`
-      : `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones iniciales, repetíselas exactamente como las ves arriba. Si el paciente pide otra fecha u horario diferente, buscá con check_availability y ofrece nuevas opciones (igual que en el flujo normal). Si el paciente confirma una fecha, agendá el turno normalmente.`;
+      : `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones iniciales, repetíselas exactamente como las ves arriba. Si el paciente pide otra fecha u horario diferente, buscá con check_availability y ofrece nuevas opciones (igual que en el flujo normal). Si el paciente confirma una fecha, agendá el turno normalmente. Si después de ofrecerle alternativas igual no puede en ninguna, usá notificar_doctor_rechazo. Nunca le digas que vas a avisar al doctor sin llamar a esa herramienta en el mismo mensaje.`;
 
     return `\n\nCOORDINACIÓN PENDIENTE (iniciada por el doctor): El doctor pidió coordinar un turno para "${motivo}"${rangoDesc}. Ya le enviaste las opciones de fechas al paciente. NO uses get_patient_appointments — esta es una coordinación nueva, no una consulta de turnos existentes.
 El paciente ya está registrado por el consultorio: NO le pidas ningún dato (ni nombre, ni obra social, ni ningún otro), aunque el flujo para pacientes nuevos diga lo contrario. Cuando elija una fecha, agendá directamente.${opcionesEnviadas}
@@ -739,21 +739,26 @@ function variantesTelefono(tel) {
   return v;
 }
 
-// Devuelve el teléfono con el que el paciente está guardado. Si existen varias variantes,
-// gana la que tiene una coordinación activa; si no, el número exacto que llegó.
+// Devuelve el teléfono con el que el paciente está guardado. Si existen varias variantes:
+// 1) la que tiene una coordinación activa, 2) la que tiene nombre real (no el provisorio "Paciente"),
+// 3) la más antigua. Así un duplicado provisorio nunca le gana a la ficha real.
 async function resolverTelefonoPaciente(from) {
   const existentes = [];
   for (const tel of variantesTelefono(from)) {
     const p = await db.getPatient(tel).catch(() => null);
-    if (p) existentes.push(tel);
+    if (p) existentes.push(p);
   }
   if (existentes.length === 0) return from;
-  if (existentes.length === 1) return existentes[0];
-  for (const tel of existentes) {
-    const task = await db.getPendingTask(tel).catch(() => null);
-    if (task) return tel;
+  if (existentes.length === 1) return existentes[0].telefono;
+  for (const p of existentes) {
+    const task = await db.getPendingTask(p.telefono).catch(() => null);
+    if (task) return p.telefono;
   }
-  return existentes.includes(from) ? from : existentes[0];
+  const esReal = p => p.nombre && p.nombre !== "Paciente";
+  const ordenados = [...existentes].sort((a, b) =>
+    (esReal(b) - esReal(a)) || (new Date(a.created_at) - new Date(b.created_at)));
+  console.warn(`[whatsapp] ${from} tiene fichas duplicadas (${existentes.map(p => `${p.telefono}:${p.nombre}`).join(", ")}) — se usa ${ordenados[0].telefono}`);
+  return ordenados[0].telefono;
 }
 
 app.post("/webhook", async (req, res) => {
