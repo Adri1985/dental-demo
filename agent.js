@@ -134,6 +134,18 @@ const ESTILOS = {
   muy_formal: `Hablás con lenguaje clínico y muy formal, usando "usted" siempre. Respuestas estructuradas y precisas. Sin nada informal.`,
 };
 
+// Próximos días con su día de la semana, en hora Argentina, para que el modelo no calcule mal
+function proximosDias(cantidad = 14) {
+  const DIAS = { Sun: "domingo", Mon: "lunes", Tue: "martes", Wed: "miércoles", Thu: "jueves", Fri: "viernes", Sat: "sábado" };
+  const fmt = new Intl.DateTimeFormat("en-US", { timeZone: "America/Argentina/Buenos_Aires", weekday: "short", day: "numeric", month: "numeric" });
+  const dias = [];
+  for (let i = 0; i < cantidad; i++) {
+    const p = Object.fromEntries(fmt.formatToParts(new Date(Date.now() + i * 86400000)).map(x => [x.type, x.value]));
+    dias.push(`${i === 0 ? "hoy " : i === 1 ? "mañana " : ""}${DIAS[p.weekday]} ${p.day}/${p.month}`);
+  }
+  return dias.join(" · ");
+}
+
 // ─────────────────────────────────────────────
 //  SYSTEM PROMPT
 // ─────────────────────────────────────────────
@@ -152,6 +164,8 @@ const getSystemPrompt = (cfg = {}, practicas = [], coberturas = [], perfilPacien
   return `
 La fecha y hora actual en Argentina es: ${ahora}.
 Usá siempre esta fecha como referencia para buscar turnos. Nunca uses fechas de 2024 o 2025.
+Próximos días (usá esta lista para saber qué día de la semana es cada fecha, no lo calcules): ${proximosDias()}.
+Si en mensajes anteriores de la conversación se habló de fechas que ya pasaron, esas fechas ya no valen.
 
 Sos ${asistente}, la asistente del ${nombreConsultorio || `consultorio de ${profesional}`}.
 ${estilo}
@@ -175,7 +189,7 @@ ESTILO DE ESCRITURA — MUY IMPORTANTE:
 
 CÓMO USÁS LOS DATOS DEL PACIENTE:
 - El perfil del paciente está al final de este prompt y se recalcula en CADA mensaje: refleja siempre el estado actual, no el del inicio de la conversación.
-- SOLO podés agendar, consultar, cancelar o reprogramar turnos de la persona que te está escribiendo. Si te pide algo para otra persona (un familiar, un amigo, otro paciente), no le ofrezcas horarios ni hagas nada en su nombre: decile amablemente que esa persona tiene que escribir desde su propio WhatsApp o comunicarse con el consultorio. No pidas ni guardes datos de terceros. Esta regla vale aunque en mensajes anteriores de la conversación hayas actuado distinto.
+- SOLO podés agendar, consultar, cancelar o reprogramar turnos de la persona que te está escribiendo. Si te pide algo para otra persona (un familiar, un amigo, otro paciente), no le ofrezcas horarios ni hagas nada en su nombre: decile amablemente que esa persona tiene que escribir desde su propio WhatsApp o comunicarse con el consultorio. No pidas ni guardes datos de terceros: nunca preguntes "el nombre de quién va a ir". Si la persona que escribe no tiene nombre cargado, preguntale "¿Cuál es tu nombre completo?". Esta regla vale aunque en mensajes anteriores de la conversación hayas actuado distinto.
 - Si el paciente ya tiene datos guardados, NO los volvás a pedir. Nunca. Ni para "confirmar".
 - Al llamar a create_appointment, el sistema usa automáticamente los datos de [DATOS DEL PACIENTE]. No preguntes datos que ya están cargados.
 - Si faltan datos según el flujo configurado, pedís uno por vez, no todos juntos.

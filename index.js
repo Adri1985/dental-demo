@@ -224,15 +224,21 @@ async function sendWhatsAppTemplate(to, templateName, params, perfil = null, idi
 // ─────────────────────────────────────────────
 function buildPatientContext(patient, { coordinacionDoctor = false } = {}) {
   const { nombre, obra_social, telefono, primer_turno_realizado } = patient;
-  // En la coordinación iniciada por el doctor el paciente ya está registrado: no se le pide ningún dato
-  const completo = coordinacionDoctor || (nombre && obra_social);
+  // "Paciente" es el nombre provisorio de los números nuevos: no cuenta como nombre cargado
+  const tieneNombre = !!nombre && nombre !== "Paciente";
+  // En la coordinación iniciada por el doctor el paciente ya está registrado: no se le piden datos
+  const completo = coordinacionDoctor || (tieneNombre && obra_social);
   const tieneTurnosPrevios = !!primer_turno_realizado;
+  const pedirNombre = `Su nombre todavía no está cargado: preguntale "¿Cuál es tu nombre completo?" (el de la persona que te escribe) y guardalo con save_patient_data. Nunca preguntes el nombre "de quién va a ir" ni de otra persona.`;
 
   if (completo) {
-    return `[DATOS DEL PACIENTE]\nNombre: ${nombre}\nObra social: ${obra_social || "no registrada"}\nTeléfono: ${telefono}\nEstado: paciente registrado — NO pedir ningún dato al paciente.\nes_nuevo: false — NO decirle que llegue antes para completar ficha. Ya tiene datos registrados.\ntiene_turnos_previos: ${tieneTurnosPrevios} — ${tieneTurnosPrevios ? "ya tuvo consultas anteriores, NO aplicar descuentos que digan 'solo primera consulta'." : "nunca tuvo un turno confirmado, puede aplicar descuentos de primera consulta si corresponde."}`;
+    const estado = tieneNombre
+      ? "paciente registrado — NO pedir ningún dato al paciente."
+      : `paciente registrado por el consultorio — no le pidas otros datos. ${pedirNombre} Si no te lo da, igual podés agendar.`;
+    return `[DATOS DEL PACIENTE]\nNombre: ${tieneNombre ? nombre : "pendiente"}\nObra social: ${obra_social || "no registrada"}\nTeléfono: ${telefono}\nEstado: ${estado}\nes_nuevo: false — NO decirle que llegue antes para completar ficha. Ya tiene datos registrados.\ntiene_turnos_previos: ${tieneTurnosPrevios} — ${tieneTurnosPrevios ? "ya tuvo consultas anteriores, NO aplicar descuentos que digan 'solo primera consulta'." : "nunca tuvo un turno confirmado, puede aplicar descuentos de primera consulta si corresponde."}`;
   }
-  const faltantes = [!nombre && "nombre", !obra_social && "obra social"].filter(Boolean).join(", ");
-  return `[DATOS DEL PACIENTE]\nNombre: ${nombre || "pendiente"}\nObra social: ${obra_social || "pendiente"}\nTeléfono: ${telefono}\nEstado: paciente registrado con datos incompletos — seguí el flujo configurado para saber qué datos pedir. Los únicos que faltan según el flujo son: ${faltantes || "ninguno"}. No pedir datos que ya están cargados.\nes_nuevo: true — al confirmar el turno, avisarle que llegue unos minutos antes para completar la ficha (ver política del consultorio).\ntiene_turnos_previos: ${tieneTurnosPrevios} — ${tieneTurnosPrevios ? "ya tuvo consultas anteriores, NO aplicar descuentos que digan 'solo primera consulta'." : "nunca tuvo un turno confirmado, puede aplicar descuentos de primera consulta si corresponde."}`;
+  const faltantes = [!tieneNombre && "nombre", !obra_social && "obra social"].filter(Boolean).join(", ");
+  return `[DATOS DEL PACIENTE]\nNombre: ${tieneNombre ? nombre : "pendiente"}\nObra social: ${obra_social || "pendiente"}\nTeléfono: ${telefono}\nEstado: paciente registrado con datos incompletos — seguí el flujo configurado para saber qué datos pedir. Los únicos que faltan según el flujo son: ${faltantes || "ninguno"}. No pedir datos que ya están cargados.${tieneNombre ? "" : " " + pedirNombre}\nes_nuevo: true — al confirmar el turno, avisarle que llegue unos minutos antes para completar la ficha (ver política del consultorio).\ntiene_turnos_previos: ${tieneTurnosPrevios} — ${tieneTurnosPrevios ? "ya tuvo consultas anteriores, NO aplicar descuentos que digan 'solo primera consulta'." : "nunca tuvo un turno confirmado, puede aplicar descuentos de primera consulta si corresponde."}`;
 }
 
 // ─────────────────────────────────────────────
@@ -463,6 +469,8 @@ function humanDelay(text) {
 //  LOOP PRINCIPAL DEL AGENTE
 //  Lee cfg y prácticas de DB en cada llamada
 // ─────────────────────────────────────────────
+const HORAS_PARA_REINICIAR_HISTORIAL = 48;
+
 async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTORIO_ID) {
   console.log(`[agent] mensaje entrante: "${userMessage.slice(0, 100)}"`);
   const patient = await db.getPatient(telefono);
@@ -476,6 +484,15 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
   if (typeof claudeHistory[0]?.content === "string" &&
       claudeHistory[0].content.startsWith("[DATOS DEL PACIENTE]")) {
     claudeHistory = claudeHistory.slice(2);
+  }
+
+  // Si el paciente vuelve después de un tiempo, la conversación vieja no se retoma: los turnos y
+  // fechas que se hablaron ya no valen. Una coordinación activa no se pierde (viene de la base).
+  const previa = await db.getActividadPrevia(telefono).catch(() => null);
+  if (previa && claudeHistory.length && Date.now() - previa.getTime() > HORAS_PARA_REINICIAR_HISTORIAL * 3600 * 1000) {
+    const dias = Math.floor((Date.now() - previa.getTime()) / 86400000);
+    console.log(`[agent] ${telefono} vuelve después de ${dias} días sin actividad — historial reiniciado`);
+    claudeHistory = [];
   }
 
   claudeHistory.push({ role: "user", content: userMessage });
@@ -529,7 +546,7 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
       : `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones iniciales, repetíselas exactamente como las ves arriba. Si el paciente pide otra fecha u horario diferente, buscá con check_availability y ofrece nuevas opciones (igual que en el flujo normal). Si el paciente confirma una fecha, agendá el turno normalmente. Si después de ofrecerle alternativas igual no puede en ninguna, usá notificar_doctor_rechazo. Nunca le digas que vas a avisar al doctor sin llamar a esa herramienta en el mismo mensaje.`;
 
     return `\n\nCOORDINACIÓN PENDIENTE (iniciada por el doctor): El doctor pidió coordinar un turno para "${motivo}"${rangoDesc}. Ya le enviaste las opciones de fechas al paciente. NO uses get_patient_appointments — esta es una coordinación nueva, no una consulta de turnos existentes.
-El paciente ya está registrado por el consultorio: NO le pidas ningún dato (ni nombre, ni obra social, ni ningún otro), aunque el flujo para pacientes nuevos diga lo contrario. Cuando elija una fecha, agendá directamente.${opcionesEnviadas}
+El paciente ya está registrado por el consultorio: NO le pidas datos (ni obra social ni ningún otro), aunque el flujo para pacientes nuevos diga lo contrario. La única excepción es el nombre, si en [DATOS DEL PACIENTE] figura como pendiente. Cuando elija una fecha, agendá directamente.${opcionesEnviadas}
 ${instrRango}
 ${importanteCtx}`;
   })();

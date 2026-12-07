@@ -743,6 +743,16 @@ async function addMessage(telefono, role, text, ts, es_manual = false, sent_by =
   await pool.query("UPDATE patients SET updated_at = NOW() WHERE telefono = $1", [telefono]).catch(() => {});
 }
 
+// Fecha del mensaje anterior al último (el último es el que acaba de entrar)
+async function getActividadPrevia(telefono) {
+  if (!USE_DB) {
+    const msgs = store.messages[telefono] || [];
+    return msgs.length >= 2 ? new Date(msgs[msgs.length - 2].ts) : null;
+  }
+  const { rows } = await pool.query("SELECT ts FROM messages WHERE telefono = $1 ORDER BY id DESC OFFSET 1 LIMIT 1", [telefono]);
+  return rows[0]?.ts ? new Date(rows[0].ts) : null;
+}
+
 async function getMessages(telefono) {
   if (!USE_DB) return store.messages[telefono] || [];
   const { rows } = await pool.query("SELECT role, text, ts, es_manual, sent_by FROM messages WHERE telefono = $1 ORDER BY id ASC", [telefono]);
@@ -1070,7 +1080,7 @@ module.exports = {
   // messages
   addMessage, getMessages, clearMessages,
   // claude history
-  getClaudeHistory, saveClaudeHistory, clearClaudeHistory,
+  getClaudeHistory, saveClaudeHistory, clearClaudeHistory, getActividadPrevia,
   // perfiles de integración
   getProfiles, getActiveProfile, getProfileById,
   createProfile, updateProfile, activateProfile, deleteProfile,
