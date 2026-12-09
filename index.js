@@ -10,6 +10,7 @@ const {
   checkAvailability, createAppointment, cancelAppointment,
   findPatientByIdentifier, getPatientAppointments, getAppointmentsByDay,
   getRegisteredPatientsInRange, createBlockEvent, getAvailableSlotsInRange, validarHorarioAtencion,
+  marcarACA, listarTurnosDeMia,
 } = require("./calendar");
 const { google } = require("googleapis");
 const { getSystemPrompt, TOOLS, config } = require("./agent");
@@ -255,6 +256,12 @@ function esParaQuienEscribe(paraQuien, patient) {
   return tokens.some(t => delPaciente.has(t));
 }
 
+// Instante del turno: si la fecha no trae zona horaria, es hora Argentina
+function inicioTurno(fecha_hora) {
+  const f = String(fecha_hora || "");
+  return new Date(/Z|[+-]\d{2}:?\d{2}$/.test(f) ? f : f.replace(" ", "T") + "-03:00");
+}
+
 // Teléfonos a los que ya se les mostró la lista de sus turnos (para permitir cancelar uno de varios)
 const turnosMostrados = new Map();
 const VENTANA_LISTA_TURNOS_MS = 30 * 60 * 1000;
@@ -378,12 +385,20 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
           console.log(`[agent] pending_task ${task.id} → completed (turno ${resultado.event_id})`);
         }
         const aNombre = patient?.nombre || "el paciente";
+        await db.registrarTurno({
+          consultorio_id, event_id: resultado.event_id, telefono,
+          nombre: patient?.nombre, practica: input.tipo_practica,
+          inicio: inicioTurno(input.fecha_hora), duracion_min: parseInt(input.duracion_minutos) || 30,
+          origen: opts.coordinacionDoctor ? "coordinacion" : "paciente",
+          detalle: turnoAReemplazar ? `reprogramado desde ${turnoAReemplazar.label}` : (opts.coordinacionDoctor ? "por coordinación del doctor" : "pedido por el paciente"),
+        }).catch(e => console.error("[turnos] error registrando:", e.message));
         // Reprogramación: el turno nuevo ya existe, recién ahora se cancela el anterior
         let reemplazo = {};
         if (turnoAReemplazar) {
           try {
             await cancelAppointment({ event_id: turnoAReemplazar.event_id, creds });
             reemplazo = { turno_anterior_cancelado: turnoAReemplazar.label };
+            await db.cambiarEstadoTurno(turnoAReemplazar.event_id, "reprogramado", "el paciente lo movió a otro horario").catch(() => {});
             console.log(`[agent] reprogramación — ${telefono}: cancelado ${turnoAReemplazar.event_id} (${turnoAReemplazar.label})`);
           } catch (e) {
             console.error(`[agent] reprogramación — no se pudo cancelar ${turnoAReemplazar.event_id}:`, e.message);
@@ -420,6 +435,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       }
       const res = await cancelAppointment({ event_id: input.event_id, creds });
       turnosMostrados.delete(telefono);
+      await db.cambiarEstadoTurno(input.event_id, "cancelado", "cancelado por el paciente por WhatsApp").catch(() => {});
       return { ...res, turno_cancelado: turno.label, nota: `Confirmale al paciente que se canceló el turno del ${turno.label}.` };
     }
     case "get_patient_appointments": {
@@ -1104,6 +1120,7 @@ app.delete("/appointments/:eventId", authMiddleware, async (req, res) => {
     const perfil = await getPerfilActivo(consultorioDe(req));
     await cancelAppointment({ event_id: req.params.eventId, creds: credsCalendar(perfil) });
     console.log(`[turnos] evento ${req.params.eventId} eliminado por ${req.user.email}`);
+    await db.cambiarEstadoTurno(req.params.eventId, "cancelado", `eliminado desde el panel por ${req.user.email}`).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
     console.error("[DELETE /appointments]", err.message);
@@ -1474,6 +1491,15 @@ app.post("/appointments/manual", authMiddleware, async (req, res) => {
 
     if (!result.ok && result.error) return res.status(409).json({ ok: false, error: result.error });
 
+    if (result.event_id && telefono) {
+      const sender = await db.getUserByEmail(req.user.email).catch(() => null);
+      await db.registrarTurno({
+        consultorio_id: consultorioId, event_id: result.event_id, telefono, nombre: nombre || null,
+        practica: detalle, inicio: inicioTurno(fecha_hora), duracion_min: parseInt(duracion_min) || 30,
+        origen: "panel", detalle: `agendado desde el panel por ${sender?.nombre || req.user.email}`,
+      }).catch(e => console.error("[turnos] error registrando:", e.message));
+    }
+
     // Enviar WhatsApp con template si se pidió y hay teléfono
     if (enviar_whatsapp && telefono) {
       const fechaLabel = new Date(`${fecha}T12:00:00-03:00`).toLocaleDateString("es-AR", {
@@ -1599,6 +1625,7 @@ app.post("/appointments/block", authMiddleware, async (req, res) => {
     // Cancelar los turnos de pacientes afectados en el calendario
     for (const p of afectados) {
       if (p.event_id) {
+        await db.cambiarEstadoTurno(p.event_id, "cancelado", "cancelado por bloqueo de horario").catch(() => {});
         await cancelAppointment({ event_id: p.event_id, creds }).catch(e =>
           console.error(`[block] error cancelando evento ${p.event_id}:`, e.message)
         );
@@ -1972,10 +1999,31 @@ async function logStartupState() {
   }
 }
 
+// Carga en el registro los turnos futuros de Mía que todavía no están (no duplica, no genera notificaciones)
+async function importarTurnosDeMia(consultorio_id = DEFAULT_CONSULTORIO_ID) {
+  if (!db.pool) return { importados: 0, total: 0 };
+  const perfil = await getPerfilActivo(consultorio_id);
+  if (!perfil) return { importados: 0, total: 0 };
+  const turnos = await listarTurnosDeMia({ creds: credsCalendar(perfil) });
+  let importados = 0;
+  for (const t of turnos) {
+    const r = await db.registrarTurno({ ...t, consultorio_id, origen: "importado", conEvento: false }).catch(() => null);
+    if (r) importados++;
+  }
+  console.log(`[turnos] importación: ${importados} nuevos de ${turnos.length} turnos futuros de Mía en Calendar`);
+  return { importados, total: turnos.length };
+}
+
+app.post("/admin/turnos/importar", authMiddleware, async (req, res) => {
+  try { res.json({ ok: true, ...(await importarTurnosDeMia(consultorioDe(req))) }); }
+  catch (err) { console.error("[turnos/importar]", err.message); res.status(500).json({ ok: false, error: err.message }); }
+});
+
 db.initDB()
   .then(async () => {
     const PORT = process.env.PORT || 3000;
     app.listen(PORT, () => console.log(`Backend corriendo en http://localhost:${PORT}`));
     await logStartupState();
+    importarTurnosDeMia().catch(e => console.error("[turnos] error en la importación inicial:", e.message));
   })
   .catch((err) => { console.error("[db] Error al inicializar:", err); process.exit(1); });

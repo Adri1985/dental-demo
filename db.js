@@ -275,6 +275,37 @@ async function initDB() {
   await pool.query(`ALTER TABLE pending_tasks ADD COLUMN IF NOT EXISTS duracion_definida BOOLEAN DEFAULT false`)
     .catch(e => console.log("[db] migracion duracion_definida:", e.message));
 
+  // Registro de turnos (Calendar sigue siendo la agenda; acá queda el estado y su historial)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS turnos (
+      id                      SERIAL PRIMARY KEY,
+      consultorio_id          INTEGER,
+      event_id                TEXT UNIQUE NOT NULL,
+      telefono                TEXT,
+      nombre                  TEXT,
+      practica                TEXT,
+      inicio                  TIMESTAMPTZ,
+      duracion_min            INTEGER,
+      origen                  TEXT,
+      estado                  TEXT DEFAULT 'agendado',
+      recordatorio_enviado_at TIMESTAMPTZ,
+      respuesta               TEXT,
+      respuesta_at            TIMESTAMPTZ,
+      created_at              TIMESTAMPTZ DEFAULT NOW(),
+      updated_at              TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_turnos_inicio   ON turnos(inicio);
+    CREATE INDEX IF NOT EXISTS idx_turnos_telefono ON turnos(telefono);
+    CREATE TABLE IF NOT EXISTS turno_eventos (
+      id         SERIAL PRIMARY KEY,
+      turno_id   INTEGER REFERENCES turnos(id) ON DELETE CASCADE,
+      tipo       TEXT,
+      detalle    TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_turno_eventos_created ON turno_eventos(created_at DESC);
+  `).catch(e => console.log("[db] migracion turnos:", e.message));
+
   // Historial de conversaciones del equipo con Mía (coordinaciones)
   await pool.query(`
     CREATE TABLE IF NOT EXISTS admin_mia_log (
@@ -590,6 +621,42 @@ async function getPendingTasksNeedingReview(consultorio_id = 1) {
     [consultorio_id]
   );
   return rows;
+}
+
+// ─── Registro de turnos ───────────────────────────────────────
+// Alta de un turno. Si ya existe (mismo evento de Calendar) no se toca.
+// conEvento=false se usa en la importación inicial, para no llenar las notificaciones del día.
+async function registrarTurno({ consultorio_id, event_id, telefono, nombre, practica, inicio, duracion_min, origen, detalle, conEvento = true }) {
+  if (!USE_DB || !event_id) return null;
+  const { rows } = await pool.query(
+    `INSERT INTO turnos (consultorio_id, event_id, telefono, nombre, practica, inicio, duracion_min, origen)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (event_id) DO NOTHING RETURNING *`,
+    [consultorio_id || null, event_id, telefono || null, nombre || null, practica || null, inicio || null, duracion_min || null, origen || null]
+  );
+  if (rows[0] && conEvento) {
+    await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, 'agendado', $2)", [rows[0].id, detalle || null]);
+  }
+  return rows[0] || null;
+}
+
+// Cambia el estado de un turno y deja el cambio en el historial
+async function cambiarEstadoTurno(event_id, estado, detalle) {
+  if (!USE_DB || !event_id) return null;
+  const { rows } = await pool.query(
+    "UPDATE turnos SET estado = $2, updated_at = NOW() WHERE event_id = $1 RETURNING *",
+    [event_id, estado]
+  );
+  if (rows[0]) {
+    await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, $2, $3)", [rows[0].id, estado, detalle || null]);
+  }
+  return rows[0] || null;
+}
+
+async function getTurnoByEvent(event_id) {
+  if (!USE_DB || !event_id) return null;
+  const { rows } = await pool.query("SELECT * FROM turnos WHERE event_id = $1", [event_id]);
+  return rows[0] || null;
 }
 
 // Borra al paciente y todo lo que cuelga de su teléfono, en una sola transacción.
@@ -1066,6 +1133,8 @@ module.exports = {
   createPendingTask, getPendingTask, updatePendingTaskStatus, getPendingTasksNeedingReview,
   // historial del equipo con Mía
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
+  // registro de turnos
+  registrarTurno, cambiarEstadoTurno, getTurnoByEvent,
   // vcf import + patient update
   bulkImportPatients, updatePatientFull,
   // auth

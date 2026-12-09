@@ -95,7 +95,7 @@ async function getPatientAppointments(telefono, dni, creds) {
   // Solo por teléfono: el DNI se carga a mano y no identifica a quien escribe
   const encontrados = eventos.filter((ev) => {
     const desc = ev.description || "";
-    const matchTel = telefono && desc.includes(`Teléfono: ${telefono}`);
+    const matchTel = telefono && desc.includes(`Teléfono: ${telefono}`) && ev.transparency !== "transparent";
     if (matchTel) console.log(`[getPatientAppointments] match: ${ev.summary} | ${ev.start?.dateTime}`);
     return matchTel;
   });
@@ -185,7 +185,8 @@ async function checkAvailability({ fecha_desde, fecha_hasta, duracion_minutos, e
     orderBy: "startTime",
   });
 
-  const eventos = (data.items || []).filter(ev => ev.id !== excluir_event_id);
+  // Los eventos "Mostrar como: Disponible" (transparency=transparent) no ocupan el horario: ej. avisos ACA
+  const eventos = (data.items || []).filter(ev => ev.id !== excluir_event_id && ev.transparency !== "transparent");
 
   console.log(`[checkAvailability] ${eventos.length} eventos en rango:`);
   eventos.forEach(ev => {
@@ -355,6 +356,7 @@ async function createAppointment({ paciente_nombre, paciente_telefono, paciente_
   // El turno que se está reprogramando no cuenta como conflicto
   const conflicto = (busyData.items || []).find((ev) => {
     if (excluir_event_id && ev.id === excluir_event_id) return false;
+    if (ev.transparency === "transparent") return false;
     const evStart = new Date(ev.start.dateTime || ev.start.date);
     const evEnd   = new Date(ev.end.dateTime   || ev.end.date);
     return start < evEnd && end > evStart;
@@ -555,7 +557,55 @@ async function getAvailableSlotsInRange({ fecha_desde, fecha_hasta, duracion_min
   return (slots || []).slice(0, max_slots);
 }
 
+// Turno "ausente con aviso": el evento queda visible en el calendario como aviso,
+// pero en "Disponible" (no ocupa el horario) y en gris. Devuelve el evento actualizado.
+async function marcarACA({ event_id, creds }) {
+  const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
+  const calendar = google.calendar({ version: "v3", auth: getAuthClient(sa) });
+  const { data: ev } = await calendar.events.get({ calendarId: CALENDAR_ID, eventId: event_id });
+  const nombre = (/Paciente:\s*(.+)/.exec(ev.description || "") || [])[1]?.trim() || ev.summary || "";
+  const summary = (ev.summary || "").startsWith("ACA —") ? ev.summary : `ACA — ${nombre}`;
+  const { data } = await calendar.events.patch({
+    calendarId: CALENDAR_ID, eventId: event_id,
+    requestBody: { summary, transparency: "transparent", colorId: "8" },
+  });
+  console.log(`[calendar] turno ${event_id} marcado ACA (${summary})`);
+  return data;
+}
+
+// Turnos futuros creados por Mía o el panel (descripción con "Paciente:" y "Teléfono:").
+// Se usa para la importación inicial del registro de turnos.
+async function listarTurnosDeMia({ creds, dias = 180 }) {
+  const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
+  const calendar = google.calendar({ version: "v3", auth: getAuthClient(sa) });
+  let eventos = [], pageToken;
+  do {
+    const { data } = await calendar.events.list({
+      calendarId: CALENDAR_ID, singleEvents: true, orderBy: "startTime", maxResults: 2500,
+      timeMin: new Date().toISOString(),
+      timeMax: new Date(Date.now() + dias * 86400000).toISOString(),
+      ...(pageToken ? { pageToken } : {}),
+    });
+    eventos = eventos.concat(data.items || []);
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  const campo = (desc, c) => ((new RegExp(`${c}:\\s*(.+)`).exec(desc) || [])[1] || "").trim();
+  return eventos
+    .filter(ev => ev.start?.dateTime && ev.transparency !== "transparent")
+    .filter(ev => /Paciente:/.test(ev.description || "") && campo(ev.description || "", "Teléfono"))
+    .map(ev => ({
+      event_id:     ev.id,
+      telefono:     campo(ev.description, "Teléfono"),
+      nombre:       campo(ev.description, "Paciente"),
+      practica:     campo(ev.description, "Práctica") || ev.summary,
+      inicio:       ev.start.dateTime,
+      duracion_min: Math.round((new Date(ev.end.dateTime) - new Date(ev.start.dateTime)) / 60000),
+    }));
+}
+
 module.exports = {
+  marcarACA,
+  listarTurnosDeMia,
   checkAvailability,
   createAppointment,
   cancelAppointment,
