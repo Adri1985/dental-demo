@@ -268,6 +268,13 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
     console.warn(`[agent] ${name} bloqueado — ${telefono} (${patient?.nombre}) pidió turno para "${input.para_quien}"`);
     return { error: `No se puede buscar ni agendar turnos para ${input.para_quien}: solo para ${patient.nombre}, la persona que escribe. No ofrezcas horarios. Decile amablemente que esa persona tiene que escribir desde su propio WhatsApp o comunicarse con el consultorio.` };
   }
+  // En una coordinación del doctor se usa la duración con la que se buscaron las opciones enviadas
+  if (opts.duracionCoordinacion && (name === "check_availability" || name === "create_appointment")) {
+    if (parseInt(input.duracion_minutos) !== opts.duracionCoordinacion) {
+      console.log(`[agent] ${name}: duración ${input.duracion_minutos} → ${opts.duracionCoordinacion} min (la de la coordinación)`);
+    }
+    input = { ...input, duracion_minutos: opts.duracionCoordinacion };
+  }
   switch (name) {
     case "check_availability": {
       const resultado = await checkAvailability({
@@ -537,9 +544,11 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
       ? `RANGO FIJO ESPECIFICADO POR EL DOCTOR: el doctor indicó explícitamente que el turno debe ser entre el ${pendingTask.fecha_desde || ""} y el ${pendingTask.fecha_hasta || ""}. PROHIBIDO ofrecer o buscar turnos fuera de esas fechas. Si el paciente dice que necesita antes, después o en otro momento, respondé EXACTAMENTE: "Las opciones que tengo disponibles son las que te mandé. ¿Alguna te queda bien?" NO llames a check_availability bajo ninguna circunstancia. Si ninguna fecha le sirve, usá notificar_doctor_rechazo.`
       : `Si el paciente pide fechas diferentes, podés usar check_availability para buscar otras opciones y ofrecérselas. Si no hay lugar en el rango pedido, el sistema sigue buscando solo hasta 365 días.`;
 
-    const opcionesEnviadas = pendingTask.opciones
+    const opcionesEnviadas = (pendingTask.opciones
       ? `\nOPCIONES QUE YA LE ENVIASTE AL PACIENTE: ${pendingTask.opciones}`
-      : "";
+      : "") + (pendingTask.duracion_definida
+      ? `\nDURACIÓN DEL TURNO: ${pendingTask.duracion_min} minutos (la de la práctica que pidió el doctor). Usá esa duración al buscar y al agendar.`
+      : "");
 
     const importanteCtx = tieneRango
       ? `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones, repetíselas exactamente como las ves arriba. Solo son válidas esas opciones — no ofrezcas ni busques otras. Si el paciente no puede en ninguna, usá notificar_doctor_rechazo y decile: "Perfecto, dejame consultarle al doctor si podemos hacerlo en otra fecha. ¡Gracias por avisarme!"`
@@ -595,6 +604,8 @@ ${importanteCtx}`;
         const resultado = await executeTool(block.name, block.input, telefono, cfg, perfil, consultorio_id, {
           expandir: !(pendingTask?.fecha_desde && pendingTask?.fecha_hasta),
           coordinacionDoctor: !!pendingTask,
+          // Solo coordinaciones nuevas: en las viejas la duración quedó fija en 30 y no es confiable
+          duracionCoordinacion: pendingTask?.duracion_definida ? parseInt(pendingTask.duracion_min) || null : null,
         });
         if (block.name === "create_appointment") {
           intentosAgendar++;
@@ -1171,7 +1182,7 @@ const ADMIN_MIA_TOOLS = [
       properties: {
         fecha_desde: { type: "string", description: "Fecha inicio YYYY-MM-DD" },
         fecha_hasta: { type: "string", description: "Fecha fin YYYY-MM-DD" },
-        duracion_min: { type: "integer", description: "Duración del turno en minutos (default 30)", default: 30 },
+        duracion_min: { type: "integer", description: "Duración de la práctica en minutos, según el catálogo de prácticas.", default: 30 },
         sin_rango_explicito: { type: "boolean", description: "true si el doctor NO especificó fechas (dijo 'lo antes posible' o nada). El sistema sigue buscando de a 7 días hasta encontrar disponibilidad, hasta 365 días." }
       },
       required: ["fecha_desde", "fecha_hasta"]
@@ -1188,6 +1199,7 @@ const ADMIN_MIA_TOOLS = [
         motivo:          { type: "string", description: "Práctica o razón clínica del turno (para el template, ej: 'control de implante'). 'Urgente' no es un motivo: en ese caso usá la práctica que indicó el doctor o 'consulta'." },
         opciones:        { type: "string", description: "Lista de opciones de horario (para {{3}} del template, ej: '• Jue 14/8 a las 10:00\n• Vie 15/8 a las 09:30')" },
         mensaje:         { type: "string", description: "Texto completo del mensaje (para mostrar en el panel)" },
+        duracion_min:    { type: "integer", description: "Duración del turno en minutos: la misma que usaste en ver_disponibilidad_rango (la de la práctica)." },
         fecha_desde:     { type: "string", description: "Fecha inicio del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" },
         fecha_hasta:     { type: "string", description: "Fecha fin del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" }
       },
@@ -1196,15 +1208,21 @@ const ADMIN_MIA_TOOLS = [
   }
 ];
 
-function adminMiaSystemPrompt(doctorNombre, fechaHoy) {
+function adminMiaSystemPrompt(doctorNombre, fechaHoy, catalogo = "") {
   return `Sos Mía, la asistente del consultorio dental. Ahora estás hablando con ${doctorNombre || "el doctor"} desde el panel de administración.
 
 Fecha de hoy: ${fechaHoy}
 
+PRÁCTICAS DEL CONSULTORIO Y SU DURACIÓN:
+${catalogo}
+
 Cuando te pidan coordinar un turno para un paciente:
 1. Buscá al paciente con buscar_paciente
 2. Confirmá brevemente al doctor cuál es el paciente encontrado (nombre + teléfono)
-3. Consultá disponibilidad con ver_disponibilidad_rango:
+3. Consultá disponibilidad con ver_disponibilidad_rango, siempre con duracion_min = la duración de la práctica:
+   - Elegí del catálogo de arriba la práctica que corresponda al motivo que dijo el doctor y usá su duración.
+   - Si el doctor no mencionó ninguna práctica (por ejemplo "un turno lo antes posible"), usá la duración de "Control de rutina".
+   - Si mencionó algo que no está claro a qué práctica del catálogo corresponde, preguntale cuál es antes de buscar.
    - Si el doctor especificó fechas → usá ese rango exacto
    - Si NO especificó fechas (dijo "lo antes posible", "cuanto antes", "urgente", o no dijo nada) → buscá desde hoy hasta 7 días adelante con sin_rango_explicito=true, SIN preguntarle al doctor. El sistema sigue buscando solo hasta encontrar turnos. NUNCA preguntes por el rango si no se especificó uno.
 4. Si hay opciones disponibles → usá preparar_mensaje_paciente de inmediato y avisale al doctor que ya le enviaste las opciones al paciente. NO le mostrés las opciones al doctor ni esperés su confirmación.
@@ -1212,6 +1230,7 @@ Cuando te pidan coordinar un turno para un paciente:
 
 En preparar_mensaje_paciente usá estos campos:
 - motivo: la práctica o razón clínica del turno (ej: "control", "limpieza", "control de implante"). Palabras como "urgente", "urgencia", "lo antes posible" o "cuanto antes" indican PRIORIDAD, no son el motivo: buscá desde hoy sin preguntar y, si el doctor no dijo una práctica, usá "consulta". Nunca pongas "urgencia" como motivo.
+- duracion_min: la misma duración que usaste en ver_disponibilidad_rango.
 - opciones: solo la lista de horarios con bullets (ej: "• Jue 14/8 a las 10:00 | • Vie 15/8 a las 09:30") — es el {{3}} del template, sin saltos de línea
 - mensaje: el texto completo del mensaje tal como lo verá el doctor en el panel
 - fecha_desde / fecha_hasta: SOLO si el doctor explícitamente indicó un rango de fechas como restricción (ej: "entre el 20 y el 30 de noviembre"). NO los pases si el doctor dijo "lo antes posible" o no especificó fechas — en ese caso dejá esos campos vacíos para que el paciente pueda pedir otras fechas libremente.
@@ -1228,7 +1247,14 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
   const doctorNombre = senderUser?.nombre || senderUser?.email || "el doctor";
   const fechaHoy = new Date().toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "long", day: "numeric", month: "long", year: "numeric" });
   const histActualizada = [...historia, { role: "user", content: mensaje.trim() }];
+  // Catálogo con duraciones: las opciones se buscan con la duración real de la práctica
+  const practicasCat = await db.getPracticas("agente").catch(() => []);
+  const duracionControl = parseInt(config?.control_rutina_duracion) || 30;
+  const catalogo = [`- Control de rutina: ${duracionControl} min`, ...practicasCat
+    .filter(p => !/control de rutina/i.test(p.nombre))
+    .map(p => `- ${p.nombre}: ${parseInt(p.duracion_min) || 30} min`)].join("\n");
   let respuestaFinal = "", accion = null;
+  let duracionConsultada = null; // duración con la que se buscaron las opciones que se envían
   const acciones = [];
   let pendingTaskId = null, telefonoPaciente = null;
   // Captura automática del rango consultado — para que no se pierda si el modelo
@@ -1239,7 +1265,7 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
     const response = await anthropic.messages.create({
       model: "claude-haiku-4-5",
       max_tokens: 1024,
-      system: adminMiaSystemPrompt(doctorNombre, fechaHoy),
+      system: adminMiaSystemPrompt(doctorNombre, fechaHoy, catalogo),
       tools: ADMIN_MIA_TOOLS,
       messages: histActualizada,
     });
@@ -1265,6 +1291,7 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
         else if (name === "ver_disponibilidad_rango") {
           // Guardar el rango consultado para inyectarlo en preparar_mensaje_paciente
           rangoConsultado = { fecha_desde: input.fecha_desde || null, fecha_hasta: input.fecha_hasta || null };
+          duracionConsultada = parseInt(input.duracion_min) || 30;
           console.log(`[admin-mia] ver_disponibilidad_rango — rango: ${rangoConsultado.fecha_desde} → ${rangoConsultado.fecha_hasta}`);
           const creds = credsCalendar(perfil);
           const horarios = { manana_desde: config.horario_manana_desde, manana_hasta: config.horario_manana_hasta, tarde_desde: config.horario_tarde_desde, tarde_hasta: config.horario_tarde_hasta };
@@ -1327,7 +1354,10 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           // Limpiar historia del paciente: cada coordinación nueva arranca sin contexto viejo
           await db.saveClaudeHistory(telefono, []).catch(() => {});
           await db.addMessage(telefono, "assistant", textoEnviado, ts, true, "mia_template");
-          const task = await db.createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min: 30, created_by: senderUser?.nombre || senderUser?.email || "doctor", opciones: opcionesSanitized });
+          // La coordinación guarda la duración con la que se buscaron las opciones enviadas
+          const duracionTurno = duracionConsultada || parseInt(input.duracion_min) || 30;
+          console.log(`[admin-mia] coordinación con duración ${duracionTurno} min (búsqueda: ${duracionConsultada ?? "-"}, modelo: ${input.duracion_min ?? "-"})`);
+          const task = await db.createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min: duracionTurno, duracion_definida: true, created_by: senderUser?.nombre || senderUser?.email || "doctor", opciones: opcionesSanitized });
           if (task?.id) await db.updatePendingTaskStatus(task.id, "sent").catch(() => {});
           pendingTaskId = task?.id || pendingTaskId;
           accion = { tipo: "template_enviado", telefono, nombre_paciente, mensaje: msgPaciente };

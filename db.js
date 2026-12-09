@@ -271,6 +271,9 @@ async function initDB() {
 
   await pool.query(`ALTER TABLE pending_tasks ADD COLUMN IF NOT EXISTS opciones TEXT`)
     .catch(e => console.log("[db] migracion opciones:", e.message));
+  // true = la duración es la de la práctica con la que se buscaron las opciones (coordinaciones nuevas)
+  await pool.query(`ALTER TABLE pending_tasks ADD COLUMN IF NOT EXISTS duracion_definida BOOLEAN DEFAULT false`)
+    .catch(e => console.log("[db] migracion duracion_definida:", e.message));
 
   // Historial de conversaciones del equipo con Mía (coordinaciones)
   await pool.query(`
@@ -543,7 +546,7 @@ async function searchPatients(q, consultorio_id) {
 //  PENDING TASKS
 // ─────────────────────────────────────────────
 
-async function createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min = 30, created_by, opciones }) {
+async function createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min = 30, duracion_definida = false, created_by, opciones }) {
   if (!USE_DB) return null;
   // Cancela cualquier tarea activa previa para este paciente antes de crear la nueva
   await pool.query(
@@ -551,9 +554,9 @@ async function createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, d
     [telefono]
   );
   const { rows } = await pool.query(
-    `INSERT INTO pending_tasks (telefono, motivo, fecha_desde, fecha_hasta, duracion_min, created_by, opciones)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-    [telefono, motivo || null, fecha_desde || null, fecha_hasta || null, duracion_min, created_by || null, opciones || null]
+    `INSERT INTO pending_tasks (telefono, motivo, fecha_desde, fecha_hasta, duracion_min, duracion_definida, created_by, opciones)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+    [telefono, motivo || null, fecha_desde || null, fecha_hasta || null, duracion_min, !!duracion_definida, created_by || null, opciones || null]
   );
   return rows[0];
 }
