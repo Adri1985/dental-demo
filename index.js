@@ -589,9 +589,12 @@ ${importanteCtx}`;
 
   console.log(`[agent] stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
 
-  const CONFIRMA_TURNO_RE = /(turno|cita)[^.?!\n]{0,60}(confirmad|agendad|reservad)|(confirmad|agendad|reservad)[^.?!\n]{0,40}\b(turno|cita)\b|qued(ó|o)\s+(confirmad|agendad|reservad)/i;
+  const CONFIRMA_TURNO_RE = /(turno|cita)[^.?!\n]{0,60}(confirmad|agendad|reservad|anotad|registrad)|(confirmad|agendad|reservad|anotad)[^.?!\n]{0,40}\b(turno|cita)\b|qued(ó|o|a)\s+(confirmad|agendad|reservad|anotad|registrad)|\b(te|le|lo|la)\s+(confirmo|confirmé|agendo|agendé|reservo|reservé|anoto|anoté|dejo agendad|dejé agendad)(?![a-záéíóúñ])|\b(acabo|acabamos)\s+de\s+(agendar|reservar|confirmar|anotar)|\b(agendamos|reservamos|confirmamos|agendé|reservé|confirmé)\s+(tu|su|el)\b|\b(te|lo|la)\s+(espero|esperamos)\b/i;
+  // Solo cuentan las afirmaciones: "¿Te confirmo el turno del lunes?" es una pregunta, no una confirmación
+  const afirmaConfirmacion = txt => String(txt).split(/(?<=[.!?\n])/).map(f => f.trim())
+    .filter(f => f && !f.endsWith("?") && !f.startsWith("¿")).some(f => CONFIRMA_TURNO_RE.test(f) && !NIEGA_RE.test(f));
   const NIEGA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr|qued|est[aá]|fue\s+posible)/i;
-  let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false;
+  let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false, turnoExistente = null;
   let idxReintento = -1; // mensajes internos del reintento, que no se guardan en el historial
 
   // Ronda 0: respuesta normal. Ronda 1 (solo si confirmó sin agendar): se le pide que agende.
@@ -663,10 +666,13 @@ ${importanteCtx}`;
   }
 
   // Mía no puede confirmar un turno que no se creó en este mensaje
-  afirmaTurno = CONFIRMA_TURNO_RE.test(finalText) && !NIEGA_RE.test(finalText) && turnosCreados === 0;
-  // Seguro: intentó agendar y falló. En coordinación del doctor, confirmar sin intentarlo también es falso.
-  // Fuera de eso puede estar hablando de un turno existente: solo se deja registro.
-  turnoFalso = afirmaTurno && (intentosAgendar > 0 || (!!pendingTask && !consultoTurnos));
+  // Un turno cuenta como creado solo si Google Calendar devolvió el evento en ESTE mensaje.
+  afirmaTurno = afirmaConfirmacion(finalText) && turnosCreados === 0;
+  // Es falso salvo que esté hablando de un turno que ya existía (consultó sus turnos, o ya tiene uno futuro registrado).
+  if (afirmaTurno && turnoExistente === null) {
+    turnoExistente = await db.tieneTurnoFuturo([...new Set(variantesTelefono(telefono))]).catch(() => false);
+  }
+  turnoFalso = afirmaTurno && (intentosAgendar > 0 || (!!pendingTask && !consultoTurnos) || (!consultoTurnos && !turnoExistente));
 
   // Primera vez: antes de responderle al paciente, se le pide al modelo que agende de verdad
   if (turnoFalso && ronda === 0) {

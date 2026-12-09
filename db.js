@@ -697,6 +697,16 @@ async function getTurnoConRecordatorioPendiente(telefonos) {
   return rows[0] || null;
 }
 
+// ¿El paciente ya tiene un turno futuro vigente en el registro? (para no confundir "hablar de su turno" con confirmar uno nuevo)
+async function tieneTurnoFuturo(telefonos) {
+  if (!USE_DB) return false;
+  const { rows } = await pool.query(
+    `SELECT 1 FROM turnos WHERE telefono = ANY($1::text[]) AND inicio > NOW()
+       AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa') LIMIT 1`,
+    [[].concat(telefonos).map(String)]);
+  return rows.length > 0;
+}
+
 // Novedades de turnos de un día (fecha AR): altas, cancelaciones, confirmaciones, ACA, ASA, etc.
 async function getNovedadesDelDia(consultorio_id, fecha) {
   if (!USE_DB) return [];
@@ -1194,7 +1204,7 @@ module.exports = {
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos
   registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado,
-  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getNovedadesDelDia,
+  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, tieneTurnoFuturo, getNovedadesDelDia,
   // vcf import + patient update
   bulkImportPatients, updatePatientFull,
   // auth
