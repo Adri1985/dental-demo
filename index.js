@@ -865,13 +865,57 @@ async function resolverTelefonoPaciente(from) {
   return ordenados[0].telefono;
 }
 
+// Si el paciente tiene un recordatorio sin responder y contesta SI o NO (botón o texto exacto),
+// registra la respuesta. Devuelve true si el mensaje quedó atendido (no pasa a Mía).
+async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, patient, perfil, consultorio_id }) {
+  const norm = String(texto).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+  const respuesta = /^(si|si confirmo|confirmo)$/.test(norm) ? "SI" : /^no$/.test(norm) ? "NO" : null;
+  if (!respuesta) return false;
+  const turno = await db.getTurnoConRecordatorioPendiente([...new Set([...variantesTelefono(telefono), ...variantesTelefono(from)])]);
+  if (!turno) return false;
+
+  const cuando = `${cuandoTurno(turno.inicio)} a las ${horaTurno(turno.inicio)}`;
+  const origen = esBoton ? "botón" : "texto";
+  let reply;
+  if (respuesta === "SI") {
+    await db.registrarRespuestaTurno(turno.event_id, "SI", "confirmado", `confirmó por ${origen}`);
+    reply = `¡Gracias! Su turno de ${cuando} quedó confirmado. Lo esperamos.`;
+    console.log(`[recordatorio] ${telefono} confirmó el turno ${turno.event_id}`);
+  } else {
+    // ACA: el evento queda en Calendar como "ACA — Nombre", gris y como Disponible (libera el horario)
+    let calendarOk = true;
+    try { await marcarACA({ event_id: turno.event_id, creds: credsCalendar(perfil) }); }
+    catch (e) { calendarOk = false; console.error(`[recordatorio] no se pudo marcar ACA en Calendar (${turno.event_id}):`, e.message); }
+    await db.registrarRespuestaTurno(turno.event_id, "NO", "aca", `canceló por ${origen}${calendarOk ? "" : " (no se pudo actualizar Calendar)"}`);
+    reply = `Gracias por avisar. Su turno de ${cuando} quedó cancelado. Si quiere coordinar uno nuevo, escríbanos por acá.`;
+    console.log(`[recordatorio] ${telefono} canceló el turno ${turno.event_id} (ACA)`);
+    const nombre = (patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : (turno.nombre || telefono);
+    const aviso = `❌ ${nombre} avisó que NO asiste a su turno de ${cuando}${turno.practica ? ` (${turno.practica})` : ""}. Quedó como ACA y el horario se liberó${calendarOk ? "" : " — ⚠ no se pudo actualizar Calendar, revisalo a mano"}.`;
+    const equipo = await db.getUsersByConsultorio(consultorio_id).catch(() => []);
+    for (const m of equipo) {
+      if (m.telefono) await sendWhatsAppMessage(m.telefono, aviso, perfil).catch(e => console.error(`[recordatorio] error avisando a ${m.telefono}:`, e.message));
+    }
+  }
+  await agregarAlHistorialMia(telefono, texto, reply);
+  if (patient?.modo === "humano") { console.log(`[recordatorio] conversación pausada: se registró la respuesta sin contestar`); return true; }
+  await db.addMessage(telefono, "assistant", reply, new Date().toISOString());
+  await sendWhatsAppMessage(telefono, reply, perfil);
+  return true;
+}
+
 app.post("/webhook", async (req, res) => {
   res.sendStatus(200);
   try {
     const message = req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-    if (!message || message.type !== "text") return;
+    if (!message) return;
+    // Texto, o toque de un botón de respuesta rápida (template → "button", mensaje interactivo → "interactive")
+    const esBoton = message.type === "button" || message.type === "interactive";
+    const texto = message.type === "text" ? message.text?.body
+      : message.type === "button" ? message.button?.text
+      : message.type === "interactive" ? (message.interactive?.button_reply?.title || message.interactive?.list_reply?.title)
+      : null;
+    if (!texto) return;
     let telefono = message.from;
-    const texto = message.text.body;
     console.log(`[whatsapp] mensaje de ${telefono}: ${texto}`);
     const perfil = await getPerfilActivo();
 
@@ -917,6 +961,11 @@ app.post("/webhook", async (req, res) => {
         console.log(`[alerta] palabra de alarma detectada para ${telefono}`);
       }
     } catch(e) { console.error("[alerta] error detectando alarma:", e.message); }
+
+    // Respuesta SI / NO a un recordatorio de turno
+    try {
+      if (await procesarRespuestaRecordatorio({ telefono, from: message.from, texto, esBoton, patient, perfil, consultorio_id })) return;
+    } catch (e) { console.error("[recordatorio] error procesando respuesta:", e.message); }
 
     if (patient.modo === "humano") { console.log(`[whatsapp] conversación pausada para ${telefono}`); return; }
     const reply = await runAgent(texto, telefono);
@@ -1685,7 +1734,7 @@ app.post("/appointments/block", authMiddleware, async (req, res) => {
 // Config
 app.get("/config",  authMiddleware, async (req, res) => { res.json(await db.getConfig()); });
 app.patch("/config", authMiddleware, async (req, res) => {
-  const permitidos = ["horario_manana_desde","horario_manana_hasta","horario_tarde_desde","horario_tarde_hasta","estilo_conversacion","bot_whatsapp_number","cancelacion_anticipacion_hs","tolerancia_llegada_min","anticipacion_nuevo_min","palabras_alarma","flujo_paciente_nuevo","flujo_paciente_existente","mensaje_bienvenida","precio_consulta"];
+  const permitidos = ["horario_manana_desde","horario_manana_hasta","horario_tarde_desde","horario_tarde_hasta","estilo_conversacion","bot_whatsapp_number","cancelacion_anticipacion_hs","tolerancia_llegada_min","anticipacion_nuevo_min","palabras_alarma","flujo_paciente_nuevo","flujo_paciente_existente","mensaje_bienvenida","precio_consulta","direccion_consultorio","horas_confirmacion"];
   for (const [k, v] of Object.entries(req.body)) { if (permitidos.includes(k)) await db.setConfig(k, v); }
   res.json({ ok: true, config: await db.getConfig() });
 });
@@ -1998,6 +2047,110 @@ async function logStartupState() {
     console.error("[startup] Error leyendo perfiles:", e.message);
   }
 }
+
+// ─── Recordatorios de turnos (envío manual desde la sección Notificaciones) ───
+const DIAS_SEMANA = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+const hoyAR = () => new Date().toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
+function sumarDiasYMD(ymd, n) { const d = new Date(`${ymd}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+// Próximo día hábil desde hoy (viernes, sábado y domingo → lunes). No contempla feriados.
+function proximoDiaHabil() {
+  let f = sumarDiasYMD(hoyAR(), 1);
+  while ([0, 6].includes(new Date(`${f}T12:00:00Z`).getUTCDay())) f = sumarDiasYMD(f, 1);
+  return f;
+}
+// "MAÑANA 11/12" o "el lunes 14/12"
+function cuandoTurno(inicio) {
+  const ymd = new Date(inicio).toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
+  const [, m, d] = ymd.split("-").map(Number);
+  if (ymd === sumarDiasYMD(hoyAR(), 1)) return `MAÑANA ${d}/${m}`;
+  return `el ${DIAS_SEMANA[new Date(`${ymd}T12:00:00Z`).getUTCDay()]} ${d}/${m}`;
+}
+const horaTurno = inicio => new Date(inicio).toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour: "2-digit", minute: "2-digit", hour12: false }) + " hs";
+
+// Deja un intercambio en el historial de Mía respetando la alternancia usuario/asistente
+async function agregarAlHistorialMia(telefono, textoUsuario, textoAsistente) {
+  const hist = await db.getClaudeHistory(telefono).catch(() => []) || [];
+  const ultimo = hist[hist.length - 1];
+  if (ultimo?.role === "user" && typeof ultimo.content === "string") ultimo.content += `\n${textoUsuario}`;
+  else if (ultimo?.role === "user") hist.push({ role: "assistant", content: "(sin respuesta)" }, { role: "user", content: textoUsuario });
+  else hist.push({ role: "user", content: textoUsuario });
+  hist.push({ role: "assistant", content: textoAsistente });
+  await db.saveClaudeHistory(telefono, hist).catch(() => {});
+}
+
+function estadoRecordatorio(t, horasConfirmacion) {
+  if (t.estado === "confirmado") return "confirmado";
+  if (t.estado === "aca") return "aca";
+  if (t.estado === "asa") return "asa";
+  if (t.recordatorio_enviado_at) {
+    return Date.now() - new Date(t.recordatorio_enviado_at).getTime() > horasConfirmacion * 3600 * 1000 ? "sin_confirmar" : "enviado";
+  }
+  return "pendiente";
+}
+
+app.get("/admin/recordatorios", authMiddleware, async (req, res) => {
+  try {
+    const consultorio_id = consultorioDe(req);
+    const fecha = req.query.fecha || proximoDiaHabil();
+    const cfg = await db.getConfig();
+    const horas = parseInt(cfg.horas_confirmacion) || 4;
+    let turnos = await db.getTurnosDelDia(consultorio_id, fecha);
+    // Solo los que siguen en Calendar (si se borraron a mano, no se recuerdan)
+    try {
+      const perfil = await getPerfilActivo(consultorio_id);
+      const enCalendar = new Set((await getAppointmentsByDay(fecha, credsCalendar(perfil))).map(e => e.id));
+      turnos = turnos.filter(t => enCalendar.has(t.event_id) || t.estado === "aca");
+    } catch (e) { console.error("[recordatorios] no se pudo verificar contra Calendar:", e.message); }
+    res.json({
+      fecha, horas_confirmacion: horas, direccion_cargada: !!(cfg.direccion_consultorio || "").trim(),
+      turnos: turnos.map(t => ({ ...t, hora: horaTurno(t.inicio), estado_recordatorio: estadoRecordatorio(t, horas) })),
+    });
+  } catch (err) {
+    console.error("[GET /admin/recordatorios]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/admin/recordatorios/:eventId/enviar", authMiddleware, async (req, res) => {
+  try {
+    const consultorio_id = consultorioDe(req);
+    const turno = await db.getTurnoByEvent(req.params.eventId);
+    if (!turno || String(turno.consultorio_id) !== String(consultorio_id)) return res.status(404).json({ ok: false, error: "Turno no encontrado" });
+    if (!turno.telefono) return res.status(400).json({ ok: false, error: "El turno no tiene teléfono" });
+    const cfg = await db.getConfig();
+    const direccion = (cfg.direccion_consultorio || "").trim();
+    if (!direccion) return res.status(400).json({ ok: false, error: "Falta la dirección del consultorio: cargala en Config → Flujos." });
+    const [perfil, consultorio, sender] = await Promise.all([
+      getPerfilActivo(consultorio_id), db.getConsultorio(consultorio_id), db.getUserByEmail(req.user.email).catch(() => null),
+    ]);
+    const params = [
+      consultorio?.nombre || "consultorio", cuandoTurno(turno.inicio), horaTurno(turno.inicio),
+      String(parseInt(cfg.horas_confirmacion) || 4), String(parseInt(cfg.tolerancia_llegada_min) || 15),
+      String(parseInt(cfg.cancelacion_anticipacion_hs) || 24), direccion,
+    ];
+    const ok = await sendWhatsAppTemplate(turno.telefono, "recordatorio_turno", params, perfil, "es_AR");
+    if (!ok) return res.status(502).json({ ok: false, error: "Meta rechazó el envío. Revisá que el template recordatorio_turno esté aprobado (ver log)." });
+
+    const quien = sender?.nombre || req.user.email;
+    await db.marcarRecordatorioEnviado(turno.event_id, `enviado por ${quien}`);
+    const texto = `Hola! Le escribimos del consultorio ${params[0]} para recordarle que tiene turno ${params[1]} a las ${params[2]}.\n\n👉 Por favor responda SI para confirmar o NO para cancelar.\n\n⏱️ De no recibir confirmación en las próximas ${params[3]} horas, el turno podrá ser anulado y reasignado a otro paciente.\n\n‼️ Recuerde que la tolerancia máxima de espera es de ${params[4]} minutos, pasado ese tiempo NO será atendido/a.\n\n⛔ En caso de no poder asistir, le pedimos avisar con al menos ${params[5]} hs de anticipación. De lo contrario, deberá abonar la consulta.\n\n📍 ${params[6]}\n\nMuchas gracias.`;
+    if (!(await db.getPatient(turno.telefono))) {
+      await db.upsertPatient({ telefono: turno.telefono, nombre: turno.nombre || "Paciente", consultorio_id });
+    }
+    await db.addMessage(turno.telefono, "assistant", texto, new Date().toISOString(), true, "recordatorio");
+    await agregarAlHistorialMia(turno.telefono, "[El consultorio envió el recordatorio del turno]", texto);
+    console.log(`[recordatorios] enviado a ${turno.telefono} (${turno.nombre}) por ${quien} — turno ${turno.event_id}`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[POST /admin/recordatorios/enviar]", err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get("/admin/novedades", authMiddleware, async (req, res) => {
+  try { res.json(await db.getNovedadesDelDia(consultorioDe(req), req.query.fecha || hoyAR())); }
+  catch (err) { console.error("[GET /admin/novedades]", err.message); res.status(500).json({ error: err.message }); }
+});
 
 // Carga en el registro los turnos futuros de Mía que todavía no están (no duplica, no genera notificaciones)
 async function importarTurnosDeMia(consultorio_id = DEFAULT_CONSULTORIO_ID) {

@@ -283,6 +283,7 @@
     <button class="nav-view-btn" id="btnViewTurnos" onclick="setView('turnos')">📅 Turnos</button>
     <button class="nav-view-btn" id="btnViewPacientes" onclick="setView('pacientes')">👤 Pacientes</button>
     <button class="nav-view-btn" id="btnViewCoord" onclick="setView('coordinaciones')">🗂 Coordinaciones</button>
+    <button class="nav-view-btn" id="btnViewNotif" onclick="setView('notificaciones')">🔔 Notificaciones</button>
     <button class="nav-action-btn" id="btnMiaChat" onclick="toggleMiaChat()">✦ Mía</button>
     <button class="nav-action-btn" onclick="abrirConfig()">⚙ Config</button>
     <button class="nav-action-btn danger" onclick="logout()">Salir</button>
@@ -293,6 +294,7 @@
     <button class="dropdown-item" onclick="closeMenu();setView('turnos')">📅 Turnos del día</button>
     <button class="dropdown-item" onclick="closeMenu();setView('pacientes')">👤 Pacientes</button>
     <button class="dropdown-item" onclick="closeMenu();setView('coordinaciones')">🗂 Coordinaciones</button>
+    <button class="dropdown-item" onclick="closeMenu();setView('notificaciones')">🔔 Notificaciones</button>
     <button class="dropdown-item" onclick="closeMenu();toggleMiaChat()">✦ Consultar a Mía</button>
     <button class="dropdown-item" onclick="closeMenu();abrirConfig()">⚙ Config</button>
     <button class="dropdown-item danger" onclick="closeMenu();logout()">Salir</button>
@@ -329,6 +331,25 @@
     <div class="turnos-body" id="turnosBody">
       <div class="turnos-empty">Cargando turnos...</div>
     </div>
+  </div>
+
+  <!-- Vista Notificaciones: recordatorios del próximo día hábil y novedades de turnos -->
+  <div class="turnos-panel" id="notifPanel" style="padding:20px 24px;overflow-y:auto;gap:18px">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <div style="flex:1;min-width:200px">
+        <div style="font-size:16px;font-weight:600;color:#e9edef">Recordatorios</div>
+        <div style="font-size:12px;color:#8696a0;margin-top:2px" id="recFechaLabel">Turnos registrados por Mía para el próximo día hábil</div>
+      </div>
+      <input type="date" class="turnos-date-input" id="recFechaInput" onchange="cargarRecordatorios(this.value)" />
+      <button class="btn-bloquear-rango" id="btnEnviarTodos" onclick="enviarTodosRecordatorios()">Enviar a todos los pendientes</button>
+    </div>
+    <div id="recAviso"></div>
+    <div id="recLista"><div class="turnos-empty">Cargando...</div></div>
+    <div style="border-top:1px solid #2a3942;padding-top:16px">
+      <div style="font-size:16px;font-weight:600;color:#e9edef">Novedades de hoy</div>
+      <div style="font-size:12px;color:#8696a0;margin-top:2px">Confirmaciones, ACA, ASA, turnos nuevos y cancelaciones</div>
+    </div>
+    <div id="novLista"><div class="turnos-empty">Cargando...</div></div>
   </div>
 
   <!-- Vista Coordinaciones: historial del equipo con Mía -->
@@ -691,6 +712,20 @@
           <input class="modal-input" id="cfgPalabrasAlarma" type="text" placeholder="dolor fuerte, sangrado, hinchazón, fiebre..." />
           <div style="font-size:11px;color:#8696a0;margin-top:4px">Cuando el paciente dice alguna de estas palabras, Mía escala inmediatamente al doctor</div>
         </div>
+      </div>
+      <div style="border-top:1px solid #2a3942;padding-top:14px;margin-top:4px">
+        <div style="font-size:13px;font-weight:600;margin-bottom:10px">Recordatorios de turnos</div>
+        <div class="modal-row">
+          <div class="modal-field" style="flex:3">
+            <label class="modal-label">Dirección del consultorio</label>
+            <input class="modal-input" id="cfgDireccion" type="text" placeholder="Ej: Av. Santa Fe 1234, 3° B, CABA" />
+          </div>
+          <div class="modal-field" style="flex:1">
+            <label class="modal-label">Horas para confirmar</label>
+            <input class="modal-input" id="cfgHorasConfirmacion" type="number" min="1" max="48" />
+          </div>
+        </div>
+        <div style="font-size:11px;color:#8696a0;margin-top:4px">Se usan en el recordatorio que se envía desde 🔔 Notificaciones. Pasadas esas horas sin respuesta, el turno se marca "Sin confirmar".</div>
       </div>
       <div class="modal-actions" style="margin-top:8px">
         <button class="btn btn-cancel" onclick="cerrarConfig()">Cancelar</button>
@@ -1457,6 +1492,8 @@
       document.getElementById("cfgToleranciaMin").value    = cfg.tolerancia_llegada_min   || "15";
       document.getElementById("cfgAnticipaciónMin").value  = cfg.anticipacion_nuevo_min   || "10";
       document.getElementById("cfgPalabrasAlarma").value   = cfg.palabras_alarma          || "";
+      document.getElementById("cfgDireccion").value        = cfg.direccion_consultorio    || "";
+      document.getElementById("cfgHorasConfirmacion").value = cfg.horas_confirmacion      || "4";
     } catch(e) { console.error("Error cargando flujos:", e); }
   }
 
@@ -1470,6 +1507,8 @@
         tolerancia_llegada_min:      document.getElementById("cfgToleranciaMin").value,
         anticipacion_nuevo_min:      document.getElementById("cfgAnticipaciónMin").value,
         palabras_alarma:             document.getElementById("cfgPalabrasAlarma").value.trim(),
+        direccion_consultorio:       document.getElementById("cfgDireccion").value.trim(),
+        horas_confirmacion:          document.getElementById("cfgHorasConfirmacion").value,
       })});
       cerrarConfig();
       showToast("Flujos guardados. Efectivos en el próximo mensaje.");
@@ -2379,12 +2418,15 @@
     const esTurnos    = vista === "turnos";
     const esPacientes = vista === "pacientes";
     const esCoord     = vista === "coordinaciones";
-    const esChats     = !esTurnos && !esPacientes && !esCoord;
+    const esNotif     = vista === "notificaciones";
+    const esChats     = !esTurnos && !esPacientes && !esCoord && !esNotif;
     document.getElementById("sidebar").style.display        = esChats ? "" : "none";
     document.getElementById("convoPanel").style.display     = esChats ? "" : "none";
     document.getElementById("turnosPanel").classList.toggle("visible", esTurnos);
     document.getElementById("pacientesPanel").classList.toggle("visible", esPacientes);
     document.getElementById("coordPanel").classList.toggle("visible", esCoord);
+    document.getElementById("notifPanel").classList.toggle("visible", esNotif);
+    document.getElementById("btnViewNotif").classList.toggle("active", esNotif);
     document.getElementById("btnViewChats").classList.toggle("active", esChats);
     document.getElementById("btnViewTurnos").classList.toggle("active", esTurnos);
     document.getElementById("btnViewPacientes").classList.toggle("active", esPacientes);
@@ -2392,6 +2434,113 @@
     if (esTurnos)    cargarTurnos(turnosFechaActual);
     if (esPacientes) cargarPacientes(1);
     if (esCoord)     cargarCoordinaciones();
+    if (esNotif)     { cargarRecordatorios(); cargarNovedades(); }
+  }
+
+  // ─── NOTIFICACIONES (recordatorios manuales + novedades del día) ───────────
+  let _recData = null;
+  const REC_ESTADOS = {
+    pendiente:     { txt: "Sin enviar",     bg: "#2a3942", fg: "#c9d1d6" },
+    enviado:       { txt: "Enviado, esperando respuesta", bg: "#1a3a5c", fg: "#7ecbff" },
+    sin_confirmar: { txt: "Sin confirmar",  bg: "#4a3a10", fg: "#ffd166" },
+    confirmado:    { txt: "Confirmado",     bg: "#103d2e", fg: "#25d366" },
+    aca:           { txt: "ACA — avisó que no viene", bg: "#3a3a3a", fg: "#c9d1d6" },
+    asa:           { txt: "ASA — no vino sin avisar", bg: "#4a1a1a", fg: "#ff8080" },
+  };
+  const NOV_TIPOS = {
+    agendado: "📅 Turno nuevo", cancelado: "🗑 Cancelado", reprogramado: "🔁 Reprogramado",
+    recordatorio: "🔔 Recordatorio enviado", confirmado: "✅ Confirmó", aca: "❌ ACA", asa: "🚫 ASA",
+  };
+  const horaAR = iso => new Date(iso).toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour: "2-digit", minute: "2-digit", hour12: false });
+
+  async function cargarRecordatorios(fecha) {
+    const lista = document.getElementById("recLista");
+    lista.innerHTML = '<div class="turnos-empty">Cargando...</div>';
+    try {
+      const q = fecha ? `?fecha=${encodeURIComponent(fecha)}` : "";
+      const r = await fetch(`${API}/admin/recordatorios${q}`, { headers: authH() });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+      _recData = await r.json();
+      document.getElementById("recFechaInput").value = _recData.fecha;
+      renderRecordatorios();
+    } catch (e) { lista.innerHTML = `<div class="turnos-empty">Error cargando recordatorios: ${escHtml(String(e.message || e))}</div>`; }
+  }
+
+  function renderRecordatorios() {
+    const { fecha, turnos, direccion_cargada, horas_confirmacion } = _recData;
+    document.getElementById("recFechaLabel").textContent =
+      `Turnos registrados por Mía para el ${formatFechaLabel(fecha)} · sin respuesta en ${horas_confirmacion} hs se marcan "Sin confirmar"`;
+    document.getElementById("recAviso").innerHTML = direccion_cargada ? "" :
+      `<div style="background:#4a3a10;color:#ffd166;padding:8px 12px;border-radius:8px;font-size:12px">Falta cargar la dirección del consultorio (Config → Flujos → Recordatorios de turnos). Sin ella no se pueden enviar.</div>`;
+    const pendientes = turnos.filter(t => t.estado_recordatorio === "pendiente" && t.telefono).length;
+    const btn = document.getElementById("btnEnviarTodos");
+    btn.disabled = !pendientes || !direccion_cargada;
+    btn.textContent = pendientes ? `Enviar a todos los pendientes (${pendientes})` : "Enviar a todos los pendientes";
+    const lista = document.getElementById("recLista");
+    if (!turnos.length) { lista.innerHTML = '<div class="turnos-empty">No hay turnos registrados por Mía para ese día.</div>'; return; }
+    lista.innerHTML = turnos.map(t => {
+      const est = REC_ESTADOS[t.estado_recordatorio] || REC_ESTADOS.pendiente;
+      const enviado = t.recordatorio_enviado_at ? `Enviado ${new Date(t.recordatorio_enviado_at).toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}` : "";
+      const puedeEnviar = t.telefono && direccion_cargada && ["pendiente", "enviado", "sin_confirmar"].includes(t.estado_recordatorio);
+      const txtBtn = t.estado_recordatorio === "pendiente" ? "Enviar" : "Reenviar";
+      return `<div style="display:flex;align-items:center;gap:12px;padding:10px 12px;border-bottom:1px solid #2a3942;flex-wrap:wrap">
+        <div style="font-weight:600;color:#e9edef;min-width:64px">${escHtml(t.hora)}</div>
+        <div style="flex:1;min-width:180px">
+          <div style="color:#e9edef">${escHtml(t.nombre || "Sin nombre")}</div>
+          <div style="font-size:12px;color:#8696a0">${escHtml(t.practica || "")}${t.telefono ? " · " + escHtml(t.telefono) : " · sin teléfono"}${enviado ? " · " + enviado : ""}</div>
+        </div>
+        <span style="background:${est.bg};color:${est.fg};padding:2px 10px;border-radius:10px;font-size:12px;font-weight:600">${est.txt}</span>
+        ${puedeEnviar ? `<button class="btn-bloquear-rango" data-ev="${encodeURIComponent(t.event_id)}" onclick="enviarRecordatorio(decodeURIComponent(this.dataset.ev), this)">${txtBtn}</button>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  async function enviarRecordatorio(eventId, btn, silencioso) {
+    if (btn) { btn.disabled = true; btn.textContent = "Enviando..."; }
+    try {
+      const r = await fetch(`${API}/admin/recordatorios/${encodeURIComponent(eventId)}/enviar`, { method: "POST", headers: authH() });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) throw new Error(data.error || `Error ${r.status}`);
+      if (!silencioso) { showToast("Recordatorio enviado"); await cargarRecordatorios(_recData?.fecha); cargarNovedades(); }
+      return true;
+    } catch (e) {
+      if (!silencioso) { showToast(`No se envió: ${e.message}`); if (btn) { btn.disabled = false; btn.textContent = "Reintentar"; } }
+      return e.message;
+    }
+  }
+
+  async function enviarTodosRecordatorios() {
+    if (!_recData) return;
+    const pend = _recData.turnos.filter(t => t.estado_recordatorio === "pendiente" && t.telefono);
+    const btn = document.getElementById("btnEnviarTodos");
+    btn.disabled = true;
+    let ok = 0; const errores = [];
+    for (const [i, t] of pend.entries()) {
+      btn.textContent = `Enviando ${i + 1}/${pend.length}...`;
+      const res = await enviarRecordatorio(t.event_id, null, true);
+      if (res === true) ok++; else errores.push(`${t.nombre || t.telefono}: ${res}`);
+    }
+    showToast(errores.length ? `Enviados ${ok} de ${pend.length}. Fallaron: ${errores.join(" | ")}` : `Enviados ${ok} recordatorios`);
+    await cargarRecordatorios(_recData.fecha);
+    cargarNovedades();
+  }
+
+  async function cargarNovedades() {
+    const lista = document.getElementById("novLista");
+    try {
+      const r = await fetch(`${API}/admin/novedades`, { headers: authH() });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+      const nov = await r.json();
+      if (!nov.length) { lista.innerHTML = '<div class="turnos-empty">Sin novedades por ahora.</div>'; return; }
+      lista.innerHTML = nov.map(n => {
+        const turno = n.inicio ? `${new Date(n.inicio).toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "short", day: "2-digit", month: "2-digit" })} ${horaAR(n.inicio)}` : "";
+        return `<div style="display:flex;gap:12px;padding:8px 12px;border-bottom:1px solid #2a3942;font-size:13px;flex-wrap:wrap">
+          <div style="color:#8696a0;min-width:44px">${horaAR(n.created_at)}</div>
+          <div style="min-width:150px;color:#e9edef">${NOV_TIPOS[n.tipo] || escHtml(n.tipo)}</div>
+          <div style="flex:1;min-width:180px;color:#c9d1d6">${escHtml(n.nombre || n.telefono || "")}${turno ? ` · turno ${turno}` : ""}${n.detalle ? ` <span style="color:#8696a0">— ${escHtml(n.detalle)}</span>` : ""}</div>
+        </div>`;
+      }).join("");
+    } catch (e) { lista.innerHTML = `<div class="turnos-empty">Error cargando novedades: ${escHtml(String(e.message || e))}</div>`; }
   }
 
   // ─── COORDINACIONES (historial del equipo con Mía) ───────────

@@ -653,6 +653,65 @@ async function cambiarEstadoTurno(event_id, estado, detalle) {
   return rows[0] || null;
 }
 
+// Turnos vigentes de un día (fecha AR, YYYY-MM-DD)
+async function getTurnosDelDia(consultorio_id, fecha) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT * FROM turnos
+     WHERE consultorio_id = $1
+       AND (inicio AT TIME ZONE 'America/Argentina/Buenos_Aires')::date = $2::date
+       AND estado NOT IN ('cancelado', 'reprogramado')
+     ORDER BY inicio`,
+    [consultorio_id, fecha]
+  );
+  return rows;
+}
+
+async function marcarRecordatorioEnviado(event_id, detalle) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    "UPDATE turnos SET recordatorio_enviado_at = NOW(), updated_at = NOW() WHERE event_id = $1 RETURNING *", [event_id]);
+  if (rows[0]) await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, 'recordatorio', $2)", [rows[0].id, detalle || null]);
+  return rows[0] || null;
+}
+
+// Respuesta del paciente al recordatorio (SI → confirmado, NO → aca)
+async function registrarRespuestaTurno(event_id, respuesta, estado, detalle) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    "UPDATE turnos SET respuesta = $2, respuesta_at = NOW(), estado = $3, updated_at = NOW() WHERE event_id = $1 RETURNING *",
+    [event_id, respuesta, estado]);
+  if (rows[0]) await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, $2, $3)", [rows[0].id, estado, detalle || null]);
+  return rows[0] || null;
+}
+
+// Turno futuro de este teléfono con recordatorio enviado y sin respuesta (el más reciente)
+async function getTurnoConRecordatorioPendiente(telefonos) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    `SELECT * FROM turnos
+     WHERE telefono = ANY($1::text[]) AND recordatorio_enviado_at IS NOT NULL AND respuesta IS NULL
+       AND inicio > NOW() AND estado NOT IN ('cancelado', 'reprogramado', 'aca')
+     ORDER BY recordatorio_enviado_at DESC LIMIT 1`,
+    [[].concat(telefonos).map(String)]);
+  return rows[0] || null;
+}
+
+// Novedades de turnos de un día (fecha AR): altas, cancelaciones, confirmaciones, ACA, ASA, etc.
+async function getNovedadesDelDia(consultorio_id, fecha) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT te.id, te.tipo, te.detalle, te.created_at,
+            t.event_id, t.nombre, t.telefono, t.practica, t.inicio, t.estado
+     FROM turno_eventos te
+     JOIN turnos t ON t.id = te.turno_id
+     WHERE t.consultorio_id = $1
+       AND (te.created_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date = $2::date
+     ORDER BY te.created_at DESC`,
+    [consultorio_id, fecha]);
+  return rows;
+}
+
 async function getTurnoByEvent(event_id) {
   if (!USE_DB || !event_id) return null;
   const { rows } = await pool.query("SELECT * FROM turnos WHERE event_id = $1", [event_id]);
@@ -1134,7 +1193,8 @@ module.exports = {
   // historial del equipo con Mía
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos
-  registrarTurno, cambiarEstadoTurno, getTurnoByEvent,
+  registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado,
+  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getNovedadesDelDia,
   // vcf import + patient update
   bulkImportPatients, updatePatientFull,
   // auth
