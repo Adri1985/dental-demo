@@ -766,6 +766,19 @@ async function getTurnosConRecordatorioPendiente(telefonos) {
   return rows;
 }
 
+// Turnos confirmados a los que se les volvió a mandar el recordatorio después de la respuesta (últimas 48 hs)
+async function getTurnosConfirmadosReRecordados(telefonos) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT * FROM turnos
+     WHERE (telefono = ANY($1::text[]) OR familiar_id IN (SELECT familiar_id FROM familiar_titulares WHERE telefono_titular = ANY($1::text[])))
+       AND estado = 'confirmado' AND inicio > NOW() AND respuesta_at IS NOT NULL
+       AND recordatorio_enviado_at > respuesta_at AND recordatorio_enviado_at > NOW() - INTERVAL '48 hours'
+     ORDER BY recordatorio_enviado_at DESC`,
+    [[].concat(telefonos).map(String)]);
+  return rows;
+}
+
 // ─── Grupo familiar ───────────────────────────────────────────
 // familiares = personas (sin WhatsApp propio), identificadas por DNI único por consultorio.
 // familiar_titulares = vínculos persona ↔ titular (un hijo puede estar a cargo del padre y de la madre).
@@ -1422,7 +1435,7 @@ module.exports = {
   // historial del equipo con Mía
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos
-  registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado,
+  registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado, getTurnosConfirmadosReRecordados,
   registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getNovedadesDelDia,
   // grupo familiar
   getFamiliares, getFamiliar, addFamiliar, updateFamiliar, deleteFamiliar, getGruposFamiliares, searchFamiliares,

@@ -1225,10 +1225,15 @@ async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, c
   const respuesta = /^(si|si confirmo|confirmo)$/.test(norm) ? "SI" : /^no$/.test(norm) ? "NO" : null;
   if (!respuesta) return false;
   const pendientes = await db.getTurnosConRecordatorioPendiente([...new Set([...variantesTelefono(telefono), ...variantesTelefono(from)])]);
+  // NO a un turno que ya estaba confirmado (cambió de idea, o el otro titular avisa que no va): se cancela igual
+  let turnoYaConfirmado = null;
   if (!pendientes.length || (contextId && !pendientes.some(t => (t.recordatorio_wamid || "").split(",").includes(contextId)))) {
-    // Tocó el botón de un recordatorio que ya respondió otra persona (por ejemplo, el otro padre)
+    // Tocó el botón de un recordatorio ya respondido (por él mismo o por otra persona, por ejemplo el otro padre)
     const yaRespondido = contextId ? await db.getTurnoPorWamid(contextId).catch(() => null) : null;
-    if (yaRespondido?.respuesta) {
+    if (yaRespondido?.respuesta && respuesta === "NO" && yaRespondido.estado === "confirmado" && new Date(yaRespondido.inicio) > new Date()) {
+      turnoYaConfirmado = yaRespondido;
+      console.log(`[recordatorio] ${telefono} respondió NO a un turno ya confirmado (${yaRespondido.event_id}) — se cancela`);
+    } else if (yaRespondido?.respuesta) {
       const estado = yaRespondido.estado === "confirmado" ? "ya fue confirmado" : yaRespondido.estado === "aca" ? "ya fue cancelado" : "ya fue respondido";
       const reply = `Gracias. ${yaRespondido.familiar_id && yaRespondido.nombre ? `El turno de ${yaRespondido.nombre}` : "Ese turno"} de ${cuandoTurno(yaRespondido.inicio)} a las ${horaTurno(yaRespondido.inicio)} ${estado}. Si necesita cambiar algo, escríbanos por acá.`;
       console.log(`[recordatorio] ${telefono} respondió ${respuesta} a un recordatorio ya respondido (turno ${yaRespondido.event_id}, ${yaRespondido.estado})`);
@@ -1238,14 +1243,22 @@ async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, c
       await sendWhatsAppMessage(telefono, reply, perfil);
       return true;
     }
-    if (!pendientes.length) return false;
+    // "no" escrito (sin citar el mensaje) después de un recordatorio que se reenvió sobre un turno ya confirmado
+    if (!turnoYaConfirmado && !pendientes.length && !contextId && respuesta === "NO") {
+      const reenviados = await db.getTurnosConfirmadosReRecordados([...new Set([...variantesTelefono(telefono), ...variantesTelefono(from)])]).catch(() => []);
+      if (reenviados.length === 1) {
+        turnoYaConfirmado = reenviados[0];
+        console.log(`[recordatorio] ${telefono} escribió NO tras un recordatorio reenviado de un turno confirmado (${turnoYaConfirmado.event_id}) — se cancela`);
+      }
+    }
+    if (!pendientes.length && !turnoYaConfirmado) return false;
   }
   const origen = esBoton ? "botón" : "texto";
   // "el turno de Elena Gómez de MAÑANA 15/12 a las 09:30 hs" / "su turno de MAÑANA 15/12 a las 09:30 hs"
   const describir = t => `${t.familiar_id && t.nombre ? `el turno de ${t.nombre}` : "su turno"} de ${cuandoTurno(t.inicio)} a las ${horaTurno(t.inicio)}`;
 
   // El botón trae el id del recordatorio al que responde; si no, y hay uno solo pendiente, es ese
-  let turno = (contextId && pendientes.find(t => t.recordatorio_wamid === contextId)) || (pendientes.length === 1 ? pendientes[0] : null);
+  let turno = turnoYaConfirmado || (contextId && pendientes.find(t => (t.recordatorio_wamid || "").split(",").includes(contextId))) || (pendientes.length === 1 ? pendientes[0] : null);
   if (!turno) {
     // Varios recordatorios pendientes en este teléfono (grupo familiar) y no se sabe a cuál responde
     if (respuesta === "SI") {
@@ -1279,7 +1292,7 @@ async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, c
     console.log(`[recordatorio] ${telefono} canceló el turno ${turno.event_id} (ACA)`);
     const titular = (patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : telefono;
     const quien = turno.familiar_id && turno.nombre ? `${titular} avisó que ${turno.nombre} NO asiste a su turno` : `${(patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : (turno.nombre || telefono)} avisó que NO asiste a su turno`;
-    const aviso = `❌ ${quien} de ${cuando}${turno.practica ? ` (${turno.practica})` : ""}. Quedó como ACA y el horario se liberó${calendarOk ? "" : " — ⚠ no se pudo actualizar Calendar, revisalo a mano"}.`;
+    const aviso = `❌ ${quien} de ${cuando}${turno.practica ? ` (${turno.practica})` : ""}${turnoYaConfirmado ? " (lo había confirmado antes)" : ""}. Quedó como ACA y el horario se liberó${calendarOk ? "" : " — ⚠ no se pudo actualizar Calendar, revisalo a mano"}.`;
     await avisarEquipo(consultorio_id, aviso, perfil);
     // Los otros titulares de la persona (por ejemplo, el otro padre) se enteran de la cancelación
     if (turno.familiar_id) {
