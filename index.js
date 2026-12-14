@@ -742,11 +742,11 @@ ${importanteCtx}`;
 
   console.log(`[agent] stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
 
-  const CONFIRMA_TURNO_RE = /(turno|cita)[^.?!\n]{0,60}(confirmad|agendad|reservad|anotad|registrad)|(confirmad|agendad|reservad|anotad)[^.?!\n]{0,40}\b(turno|cita)\b|qued(ó|o|a)\s+(confirmad|agendad|reservad|anotad|registrad)|\b(te|le|lo|la)\s+(confirmo|confirmé|agendo|agendé|reservo|reservé|anoto|anoté|dejo agendad|dejé agendad)(?![a-záéíóúñ])|\b(acabo|acabamos)\s+de\s+(agendar|reservar|confirmar|anotar)|\b(agendamos|reservamos|confirmamos|agendé|reservé|confirmé)\s+(tu|su|el)\b|\b(te|lo|la)\s+(espero|esperamos)\b/i;
+  const CONFIRMA_TURNO_RE = /(turno|cita)[^.?!\n]{0,60}(confirmad|agendad|reservad|anotad|registrad)|(confirmad|agendad|reservad|anotad)[^.?!\n]{0,40}\b(turno|cita)\b|qued(ó|o|a)\s+(confirmad|agendad|reservad)|\b(te|le|lo|la)\s+(confirmo|confirmé|agendo|agendé|reservo|reservé|dejo agendad|dejé agendad)(?![a-záéíóúñ])|\b(acabo|acabamos)\s+de\s+(agendar|reservar|confirmar)|\b(agendamos|reservamos|confirmamos|agendé|reservé|confirmé)\s+(tu|su|el)\b|\b(te|lo|la)\s+(espero|esperamos)\b/i;
   // Solo cuentan las afirmaciones: "¿Te confirmo el turno del lunes?" es una pregunta, no una confirmación
   const afirmaConfirmacion = txt => String(txt).split(/(?<=[.!?\n])/).map(f => f.trim())
     .filter(f => f && !f.endsWith("?") && !f.startsWith("¿")).some(f => CONFIRMA_TURNO_RE.test(f) && !NIEGA_RE.test(f));
-  const NIEGA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr|qued|est[aá]|fue\s+posible)/i;
+  const NIEGA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr|qued|est[aá]|fue\s+posible)|\b(todav[ií]a|a[uú]n)\s+no\b|\bno\s+(he|hemos|lo|la|te|le|les)?\s*(agend|confirm|reserv)|\bsin\s+(agendar|confirmar|reservar)|\bantes\s+de\s+(agendar|confirmar|reservar)/i;
   let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false, turnoExistente = null;
   let idxReintento = -1; // mensajes internos del reintento, que no se guardan en el historial
 
@@ -836,7 +836,7 @@ ${importanteCtx}`;
 
   // Primera vez: antes de responderle al paciente, se le pide al modelo que agende de verdad
   if (turnoFalso && ronda === 0) {
-    console.warn(`[agent] confirmó sin agendar (intentos=${intentosAgendar}) — se le pide que agende antes de responder | ${telefono}`);
+    console.warn(`[agent] confirmó sin agendar (intentos=${intentosAgendar}) — se le pide que agende antes de responder | ${telefono}: "${finalText.slice(0, 200)}"`);
     idxReintento = claudeHistory.length;
     claudeHistory.push({ role: "assistant", content: response.content });
     claudeHistory.push({ role: "user", content: "[sistema, el paciente no ve este mensaje] Le dijiste al paciente que el turno está confirmado, pero todavía no está agendado en el sistema. Si el paciente ya eligió y confirmó un horario, llamá ahora a create_appointment con ese horario. Si no está claro qué horario eligió, preguntáselo. Nunca confirmes un turno que create_appointment no haya creado." });
