@@ -304,6 +304,33 @@ function mismaPersona(a, b) {
 
 const MAX_FAMILIARES = 12;
 
+// ¿Quien escribe pidió un turno para sí mismo? Se mira su último mensaje que hable de para quién es:
+// "para mí" → sí; si en cambio nombra a la persona de la coordinación del doctor → no.
+const PARA_SI_MISMO_RE = /\bpara\s+m[ií](?![a-záéíóúñ])|\bm[ií]o(?![a-záéíóúñ])|\bmi\s+turno(?![a-záéíóúñ])|\ba\s+mi\s+nombre|\byo\s+(tambi[eé]n\s+)?(necesito|quiero|tengo\s+que)(?![a-záéíóúñ])/i;
+function pidioParaSiMismo(mensajesUsuario = [], familiarCoord, titular) {
+  const propios = new Set(tokensNombre(titular?.nombre || ""));
+  const deFamiliar = familiarCoord ? tokensNombre(familiarCoord.nombre).filter(t => !propios.has(t)) : [];
+  for (let i = mensajesUsuario.length - 1; i >= Math.max(0, mensajesUsuario.length - 6); i--) {
+    const txt = String(mensajesUsuario[i] || "");
+    if (PARA_SI_MISMO_RE.test(txt)) return true;
+    const t = tokensNombre(txt);
+    if (deFamiliar.some(x => t.includes(x))) return false;
+  }
+  return false;
+}
+
+// Durante una coordinación del doctor, ¿este pedido es para otra persona (turno aparte)?
+// Devuelve { aparte: false } (es el turno de la coordinación) o { aparte: true, familiar } (familiar null = el titular).
+function pedidoAparteDeCoordinacion(input, patient, familiares, familiarCoord, pideParaSiMismo) {
+  if (!input?.para_quien) return { aparte: false };
+  const dest = resolverDestinatario(input.para_quien, patient, familiares);
+  if (dest.familiar && dest.familiar.id !== familiarCoord?.id) return { aparte: true, familiar: dest.familiar };
+  // Coordinación para un familiar y el modelo puso al titular: solo vale si el paciente lo pidió para sí mismo
+  // (si no, suele ser un error del modelo y el turno sigue siendo el de la coordinación)
+  if (dest.titular && familiarCoord && pideParaSiMismo) return { aparte: true, familiar: null };
+  return { aparte: false };
+}
+
 // ¿El último paso de reserva en el historial fue ofrecer horarios (check_availability) sin agendar después?
 function ofrecioHorariosSinAgendar(hist = []) {
   for (let i = hist.length - 1; i >= Math.max(0, hist.length - 12); i--) {
@@ -401,11 +428,20 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
   const patient = await db.getPatient(telefono);
   // ¿Para quién es el turno? El titular (quien escribe) o alguien de su grupo familiar.
   // En la coordinación del doctor la persona ya la eligió el consultorio.
-  let familiarDestino = null;
+  let familiarDestino = null, turnoAparte = false;
   if (name === "check_availability" || name === "create_appointment") {
     if (opts.coordinacionDoctor) {
       familiarDestino = opts.familiarCoordinacion || null;
-    } else {
+      // Pedido para otra persona en medio de la coordinación: es un turno aparte, la coordinación sigue pendiente
+      const familiaresCoord = await db.getFamiliares(telefono).catch(() => []);
+      const ap = pedidoAparteDeCoordinacion(input, patient, familiaresCoord, opts.familiarCoordinacion, opts.pideParaSiMismo);
+      if (ap.aparte) {
+        turnoAparte = true;
+        console.log(`[agent] ${name} — ${telefono}: pedido aparte de la coordinación, para ${ap.familiar ? ap.familiar.nombre : "el titular"}`);
+        opts = { ...opts, coordinacionDoctor: false, familiarCoordinacion: null, duracionCoordinacion: null, expandir: true };
+      }
+    }
+    if (!opts.coordinacionDoctor) {
       const familiares = await db.getFamiliares(telefono).catch(() => []);
       const dest = resolverDestinatario(input.para_quien, patient, familiares);
       const titularNombre = patient?.nombre && patient.nombre !== "Paciente" ? patient.nombre : "la persona que escribe";
@@ -541,7 +577,9 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       }
       if (resultado?.event_id) {
         // Turno agendado: la coordinación del doctor, si había una, queda cerrada
-        const task = await db.getPendingTask(telefono).catch(() => null);
+        // (salvo que este turno sea un pedido aparte, para otra persona: la coordinación sigue pendiente)
+        const task = turnoAparte ? null : await db.getPendingTask(telefono).catch(() => null);
+        if (turnoAparte) console.log(`[agent] turno aparte ${resultado.event_id} — la coordinación del doctor sigue pendiente`);
         if (task) {
           await db.updatePendingTaskStatus(task.id, "completed").catch(e => console.error("[pending_task] error cerrando:", e.message));
           console.log(`[agent] pending_task ${task.id} → completed (turno ${resultado.event_id})`);
@@ -570,7 +608,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
         const nota = familiarDestino
           ? `El turno quedó a nombre de ${aNombre}, del grupo familiar de ${titularNombre || "quien escribe"}. Confirmale a quien te escribe que el turno es para ${aNombre}.`
           : `El turno quedó a nombre de ${aNombre}, la persona que te escribe. Confirmáselo a ella, no a otra persona.`;
-        return { ...resultado, ...reemplazo, a_nombre_de: aNombre, nota };
+        return { ...resultado, ...reemplazo, a_nombre_de: aNombre, es_familiar: !!familiarDestino, nota };
       }
       if (resultado?.ok === false) {
         const guia = resultado.conflicto_propio
@@ -760,6 +798,15 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
   const pendingTask = await db.getPendingTask(telefono).catch(() => null);
   // Coordinación del doctor para una persona del grupo familiar del titular
   const familiarCoordinacion = pendingTask?.familiar_id ? await db.getFamiliar(pendingTask.familiar_id).catch(() => null) : null;
+  // ¿Pidió un turno para sí mismo? (para no asignarle a la persona de la coordinación un turno que es del titular)
+  // Solo cuentan los mensajes posteriores al último turno agendado: un "para mí" ya atendido no se arrastra
+  const pideParaSiMismo = familiarCoordinacion ? (() => {
+    let desde = 0;
+    claudeHistory.forEach((m, i) => { if (m.role === "assistant" && Array.isArray(m.content) && m.content.some(b => b.type === "tool_use" && b.name === "create_appointment")) desde = i + 1; });
+    const textos = claudeHistory.slice(desde).filter(m => m.role === "user" && typeof m.content === "string" && !m.content.startsWith("[")).map(m => m.content);
+    return pidioParaSiMismo(textos, familiarCoordinacion, patient);
+  })() : false;
+  const familiaresTitular = pendingTask ? await db.getFamiliares(telefono).catch(() => []) : [];
   // Se relee en cada llamada: el agente puede haber guardado datos o agregado a alguien al grupo
   const contextoPaciente = async () => buildPatientContext(await db.getPatient(telefono).catch(() => null) || patient, {
     coordinacionDoctor: !!pendingTask,
@@ -787,9 +834,9 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
       ? `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones, repetíselas exactamente como las ves arriba. Solo son válidas esas opciones — no ofrezcas ni busques otras. Si el paciente no puede en ninguna, usá notificar_doctor_rechazo y decile: "Perfecto, dejame consultarle al doctor si podemos hacerlo en otra fecha. ¡Gracias por avisarme!"`
       : `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones iniciales, repetíselas exactamente como las ves arriba. Si el paciente pide otra fecha u horario diferente, buscá con check_availability y ofrece nuevas opciones (igual que en el flujo normal). Si el paciente confirma una fecha, agendá el turno normalmente. Si después de ofrecerle alternativas igual no puede en ninguna, usá notificar_doctor_rechazo. Nunca le digas que vas a avisar al doctor sin llamar a esa herramienta en el mismo mensaje.`;
 
-    const paraFamiliar = familiarCoordinacion
+    const paraFamiliar = (familiarCoordinacion
       ? `\nEL TURNO ES PARA ${familiarCoordinacion.nombre}, del grupo familiar de quien te escribe (no para el titular). Usá "${familiarCoordinacion.nombre}" en para_quien y al confirmar decí que el turno es para ${familiarCoordinacion.nombre}.`
-      : "";
+      : "") + `\nSi quien te escribe pide un turno para OTRA persona (para sí mismo${familiarCoordinacion ? "" : " o para alguien de su grupo familiar"}${familiarCoordinacion ? ` o para alguien de su grupo que no sea ${familiarCoordinacion.nombre}` : ""}), es un pedido aparte: buscá y agendá normalmente, con el nombre de esa persona en para_quien; el rango y las opciones de la coordinación no se aplican a ese pedido. Si dice que deja la coordinación para después ("olvidate", "después vemos"), no insistas con ella.`;
     return `\n\nCOORDINACIÓN PENDIENTE (iniciada por el doctor): El doctor pidió coordinar un turno para "${motivo}"${rangoDesc}.${paraFamiliar} Ya le enviaste las opciones de fechas al paciente. NO uses get_patient_appointments — esta es una coordinación nueva, no una consulta de turnos existentes.
 El paciente ya está registrado por el consultorio: NO le pidas datos (ni obra social ni ningún otro), aunque el flujo para pacientes nuevos diga lo contrario. La única excepción es el nombre, si en [DATOS DEL PACIENTE] figura como pendiente. Cuando elija una fecha, agendá directamente.${opcionesEnviadas}
 ${instrRango}
@@ -808,6 +855,8 @@ ${importanteCtx}`;
   let intentosAgendar = 0, turnosCreados = 0, consultoTurnos = false, buscoDisponibilidad = false, registroFamiliar = false;
   // Cancelaciones de este mensaje: las que fallaron (event_id → error) y las que se hicieron
   const cancelFallidas = new Map(), canceladas = [];
+  // Turnos creados en este mensaje y a nombre de quién (para que la confirmación nombre a la persona correcta)
+  const creados = [];
 
   console.log(`[agent] stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
 
@@ -822,7 +871,9 @@ ${importanteCtx}`;
   const ADMITE_FALLA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr\w*|fue\s+posible)\b|\bno\s+se\s+(cancel|elimin|anul)|\b(todav[ií]a|a[uú]n)\s+(no|est[aá]|sigue)|\bsigue\s+(agendad|vigente|en\s+pie|estando)|\bqued[aó]\s+pendiente/i;
   const afirmaCancelacion = txt => String(txt).split(/(?<=[.!?\n])/).map(f => f.trim())
     .filter(f => f && !f.endsWith("?") && !f.startsWith("¿")).some(f => CANCELA_RE.test(f));
-  let cancelacionFalsa = false;
+  let cancelacionFalsa = false, faltaNombre = [];
+  // "Rafa" y "Rafael" cuentan como el mismo nombre
+  const nombraA = (txt, nombre) => { const t = tokensNombre(txt); return tokensNombre(nombre).slice(0, 1).every(x => t.some(w => w.startsWith(x) || x.startsWith(w))); };
   let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false, turnoExistente = null;
   let idxReintento = -1; // mensajes internos del reintento, que no se guardan en el historial
 
@@ -835,7 +886,9 @@ ${importanteCtx}`;
         if (block.name === "check_availability") {
           console.log(`[agent] check_availability interceptor — pendingTask: ${pendingTask?.id || "null"} | fecha_desde: ${pendingTask?.fecha_desde || "null"} | fecha_hasta: ${pendingTask?.fecha_hasta || "null"} | req_desde: ${block.input.fecha_desde?.slice(0,10)} | req_hasta: ${block.input.fecha_hasta?.slice(0,10)}`);
         }
-        if (block.name === "check_availability" && pendingTask?.fecha_desde && pendingTask?.fecha_hasta) {
+        // Un pedido para otra persona (aparte de la coordinación) no está atado al rango del doctor
+        const esAparte = !!pendingTask && pedidoAparteDeCoordinacion(block.input, patient, familiaresTitular, familiarCoordinacion, pideParaSiMismo).aparte;
+        if (block.name === "check_availability" && pendingTask?.fecha_desde && pendingTask?.fecha_hasta && !esAparte) {
           const rangoDesde = pendingTask.fecha_desde; // YYYY-MM-DD
           const rangoHasta = pendingTask.fecha_hasta;
           const reqDesde = block.input.fecha_desde?.slice(0, 10);
@@ -853,12 +906,13 @@ ${importanteCtx}`;
           expandir: !(pendingTask?.fecha_desde && pendingTask?.fecha_hasta),
           coordinacionDoctor: !!pendingTask,
           familiarCoordinacion,
+          pideParaSiMismo,
           // Solo coordinaciones nuevas: en las viejas la duración quedó fija en 30 y no es confiable
           duracionCoordinacion: pendingTask?.duracion_definida ? parseInt(pendingTask.duracion_min) || null : null,
         });
         if (block.name === "create_appointment") {
           intentosAgendar++;
-          if (resultado?.event_id) turnosCreados++;
+          if (resultado?.event_id) { turnosCreados++; creados.push({ nombre: resultado.a_nombre_de, familiar: !!resultado.es_familiar }); }
         }
         if (block.name === "cancel_appointment") {
           if (resultado?.error || resultado?.ok === false) cancelFallidas.set(block.input.event_id, resultado?.error || "error");
@@ -931,6 +985,21 @@ ${importanteCtx}`;
     continue;
   }
 
+  // Turno a nombre de alguien del grupo familiar: la confirmación tiene que nombrarlo (nunca "tu turno" a secas)
+  faltaNombre = turnoFalso || cancelacionFalsa ? [] : creados.filter(c => c.familiar && !nombraA(finalText, c.nombre)).map(c => c.nombre);
+  if (faltaNombre.length && ronda === 0) {
+    console.warn(`[agent] confirmó sin nombrar a ${faltaNombre.join(", ")} — se le pide corregir | ${telefono}: "${finalText.slice(0, 200)}"`);
+    idxReintento = claudeHistory.length;
+    claudeHistory.push({ role: "assistant", content: response.content });
+    claudeHistory.push({ role: "user", content: `[sistema, el paciente no ve este mensaje] El turno que agendaste quedó a nombre de ${faltaNombre.join(" y ")}, NO de quien te escribe. Reescribí tu respuesta diciendo claramente que el turno es para ${faltaNombre.join(" y ")}. No digas "tu turno".` });
+    response = await anthropic.messages.create({
+      model: claudeModel, max_tokens: 1024,
+      system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
+      tools: TOOLS, tool_choice: { type: "none" }, messages: claudeHistory,
+    });
+    continue;
+  }
+
   // Primera vez: antes de responderle al paciente, se le pide al modelo que agende de verdad
   if (turnoFalso && ronda === 0) {
     console.warn(`[agent] confirmó sin agendar (intentos=${intentosAgendar}) — se le pide que agende antes de responder | ${telefono}: "${finalText.slice(0, 200)}"`);
@@ -961,6 +1030,13 @@ ${importanteCtx}`;
     for (const m of equipo) {
       if (m.telefono) await sendWhatsAppMessage(m.telefono, aviso, perfil).catch(e => console.error(`[aviso-equipo] error con ${m.telefono}:`, e.message));
     }
+  }
+
+  // Si después del reintento sigue sin decir para quién es el turno, se aclara al principio
+  if (faltaNombre.length && !turnoFalso && !cancelacionFalsa) {
+    console.error(`[agent] confirmación sin nombrar a ${faltaNombre.join(", ")} — se aclara | ${telefono}`);
+    finalText = `Aclaración: el turno quedó a nombre de ${faltaNombre.join(" y ")}.\n\n${finalText}`;
+    reescrito = true;
   }
 
   // Si después del reintento sigue diciendo que canceló algo que no se canceló: se le dice la verdad al paciente
