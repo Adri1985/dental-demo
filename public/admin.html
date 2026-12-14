@@ -2894,9 +2894,9 @@
         return;
       }
       body.innerHTML = turnos.map(t => `
-        <div class="turno-card" id="tc_${t.id}">
+        <div class="turno-card" id="tc_${t.id}"${t.aca ? ' style="opacity:.65"' : ""}>
           <div style="display:flex;flex-direction:column;align-items:center;min-width:54px">
-            <div class="turno-hora">${t.hora}</div>
+            <div class="turno-hora"${t.todo_el_dia ? ' style="font-size:13px"' : ""}>${t.todo_el_dia ? "Todo el día" : t.hora}</div>
             ${t.duracion_min ? `<div class="turno-duracion">${t.duracion_min} min</div>` : ''}
           </div>
           <div class="turno-info">
@@ -2904,9 +2904,18 @@
             <div class="turno-practica">${escHtml(t.practica || "")}</div>
             ${t.telefono ? `<div class="turno-tel">📱 ${escHtml(t.telefono)}</div>` : '<div class="turno-tel" style="color:#cc6666">Sin teléfono</div>'}
             ${t.responsable ? `<div class="turno-tel">👪 Responsable: ${escHtml(t.responsable)}</div>` : ""}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+              ${t.aca ? `<span style="background:#5c2b2b;color:#ffb4b4;padding:2px 10px;border-radius:10px;font-size:11px;font-weight:600">ACA · ausente con aviso</span>` : ""}
+              ${t.disponible
+                ? `<span title="En Google Calendar: Mostrar como Disponible — no ocupa el horario" style="background:#1f3b33;color:#7ee2b8;padding:2px 10px;border-radius:10px;font-size:11px">Disponible · no ocupa el horario</span>`
+                : `<span title="En Google Calendar: Mostrar como Ocupado — bloquea el horario" style="background:#3a3324;color:#f0c674;padding:2px 10px;border-radius:10px;font-size:11px">Ocupado · bloquea el horario</span>`}
+              ${t.todo_el_dia ? `<span style="background:#2a3942;color:#aebac1;padding:2px 10px;border-radius:10px;font-size:11px">Todo el día</span>` : ""}
+            </div>
           </div>
           <div class="turno-actions">
-            ${t.telefono
+            ${t.telefono && t.aca
+              ? `<button class="btn-recordatorio" disabled title="El paciente avisó que no viene" style="background:#3b4a54">ACA</button>`
+              : t.telefono
               ? `<button class="btn-recordatorio" id="btnRec_${t.id}" onclick="enviarRecordatorio('${escHtml(t.id)}','${escHtml(t.telefono)}','${escHtml(t.nombre||"")}','${escHtml(t.hora)}','${escHtml(t.practica||"")}','${turnosFechaActual}','${encodeURIComponent(t.responsable||"")}','${encodeURIComponent(t.inicio||"")}')">Recordatorio</button>`
               : `<button class="btn-recordatorio" disabled title="Sin teléfono">Sin tel.</button>`
             }

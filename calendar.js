@@ -470,6 +470,10 @@ async function getAppointmentsByDay(fecha, creds) {
         dni:          extraer(desc, "DNI"),
         practica:     extraer(desc, "Práctica") || ev.summary,
         duracion_min,
+        // "Mostrar como" en Google Calendar: Disponible (no ocupa el horario) u Ocupado
+        disponible:   ev.transparency === "transparent",
+        todo_el_dia:  !ev.start.dateTime,
+        aca:          (ev.summary || "").startsWith("ACA") || /^Estado: ACA/m.test(desc),
       };
     });
 }
@@ -577,9 +581,13 @@ async function marcarACA({ event_id, creds }) {
   const { data: ev } = await calendar.events.get({ calendarId: CALENDAR_ID, eventId: event_id });
   const nombre = (/Paciente:\s*(.+)/.exec(ev.description || "") || [])[1]?.trim() || ev.summary || "";
   const summary = (ev.summary || "").startsWith("ACA —") ? ev.summary : `ACA — ${nombre}`;
+  // La descripción también lo dice (primera línea), sin tocar las líneas "Paciente:", "Teléfono:", etc.
+  const cuando = new Date().toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const desc = ev.description || "";
+  const description = /^Estado: ACA/m.test(desc) ? desc : `Estado: ACA — ausente con aviso (avisó el ${cuando})\n${desc}`;
   const { data } = await calendar.events.patch({
     calendarId: CALENDAR_ID, eventId: event_id,
-    requestBody: { summary, transparency: "transparent", colorId: "8" },
+    requestBody: { summary, description, transparency: "transparent", colorId: "8" },
   });
   console.log(`[calendar] turno ${event_id} marcado ACA (${summary})`);
   return data;
