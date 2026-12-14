@@ -235,7 +235,7 @@ function buildPatientContext(patient, { coordinacionDoctor = false, familiares =
 function contextoGrupoFamiliar(patient, familiares = []) {
   const titular = patient?.nombre && patient.nombre !== "Paciente" ? patient.nombre : "la persona que escribe";
   if (!familiares.length) return `\n\n[GRUPO FAMILIAR DE ${titular}]\nTodavía no tiene personas a cargo registradas.`;
-  const lista = familiares.map(f => `- ${f.nombre} | obra social: ${f.obra_social || "pendiente"} | ${f.turnos > 0 ? "ya tuvo turnos (no es paciente nuevo)" : "nunca tuvo turnos (paciente nuevo: avisale que llegue unos minutos antes para completar la ficha)"}`).join("\n");
+  const lista = familiares.map(f => `- ${f.nombre} | DNI: ${f.dni ? "cargado" : "PENDIENTE (pedíselo antes de agendar)"} | obra social: ${f.obra_social || "pendiente"} | ${f.turnos > 0 ? "ya tuvo turnos (no es paciente nuevo)" : "nunca tuvo turnos (paciente nuevo: avisale que llegue unos minutos antes para completar la ficha)"}`).join("\n");
   return `\n\n[GRUPO FAMILIAR DE ${titular}] — personas a cargo que pueden tener turnos con este teléfono:\n${lista}`;
 }
 
@@ -320,14 +320,61 @@ function ofrecioHorariosSinAgendar(hist = []) {
 // (El titular no cuenta: Mía lo saluda por su nombre todo el tiempo.)
 async function nombraPersonaSinTurno(texto, telefono) {
   const palabras = new Set(normNombre(texto).split(/[^a-zñ]+/));
-  const [familiares, turnos] = await Promise.all([
-    db.getFamiliares(telefono),
-    db.pool ? db.pool.query(
-      `SELECT familiar_id FROM turnos WHERE telefono = ANY($1::text[]) AND inicio > NOW()
-         AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa')`, [variantesTelefono(telefono)]).then(r => r.rows) : [],
-  ]);
+  const familiares = await db.getFamiliares(telefono);
+  const turnos = db.pool && familiares.length ? (await db.pool.query(
+    `SELECT familiar_id FROM turnos WHERE familiar_id = ANY($1::int[]) AND inicio > NOW()
+       AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa')`, [familiares.map(f => f.id)])).rows : [];
   const conTurno = new Set(turnos.map(t => t.familiar_id).filter(Boolean));
   return familiares.some(f => !conTurno.has(f.id) && palabras.has(tokensNombre(f.nombre)[0]));
+}
+
+// Turnos que puede ver/cancelar quien escribe: los de su teléfono y los de las personas a su cargo
+// (aunque los haya pedido otro titular, por ejemplo la madre)
+async function turnosVisibles(telefono, creds) {
+  const familiares = await db.getFamiliares(telefono).catch(() => []);
+  const extra = await db.getEventosFuturosDeFamiliares(familiares.map(f => f.id)).catch(() => []);
+  return getPatientAppointments(telefono, null, creds, extra);
+}
+
+// Alta de una persona en el grupo familiar de un titular, identificada por DNI (Mía y panel).
+// Si el DNI ya existe en el consultorio (por ejemplo, la cargó el otro padre) y el nombre es compatible,
+// se vincula a la misma persona en lugar de crear una copia.
+async function registrarEnGrupo({ telefono, titular, nombre, dni, obra_social, creado_por, consultorio_id }) {
+  nombre = String(nombre || "").trim().replace(/\s+/g, " ");
+  const d = db.normDni(dni);
+  if (tokensNombre(nombre).length < 2) return { estado: "nombre_incompleto" };
+  if (!d || d.length < 7 || d.length > 8) return { estado: "dni_invalido" };
+  if (mismaPersona(nombre, titular?.nombre) || (titular?.dni && db.normDni(titular.dni) === d)) return { estado: "es_titular" };
+  const grupo = await db.getFamiliares(telefono);
+  // Ya está en su grupo (por DNI)
+  const enGrupo = grupo.find(f => f.dni === d);
+  // El DNI es de otra persona de su mismo grupo (nombre que no coincide): probablemente un DNI mal dado
+  if (enGrupo && !tokensNombre(enGrupo.nombre).some(t => tokensNombre(nombre).includes(t))) return { estado: "dni_de_otro_del_grupo", existente: enGrupo };
+  if (enGrupo) {
+    const act = obra_social ? await db.updateFamiliar(enGrupo.id, { obra_social }, { soloVacios: true }) : enGrupo;
+    return { estado: "ya_estaba", familiar: act || enGrupo };
+  }
+  const existente = await db.getFamiliarPorDni(consultorio_id, d);
+  // Persona de su grupo cargada antes sin DNI: se le completa
+  const sinDni = !existente && grupo.find(f => !f.dni && mismaPersona(f.nombre, nombre));
+  if (sinDni) return { estado: "ya_estaba", familiar: await db.updateFamiliar(sinDni.id, { dni: d, ...(obra_social ? { obra_social } : {}) }, { soloVacios: true }) };
+  if (grupo.length >= MAX_FAMILIARES) return { estado: "grupo_lleno", cantidad: grupo.length };
+  if (existente) {
+    // Mismo DNI: tiene que coincidir al menos el nombre o el apellido
+    const comunes = tokensNombre(existente.nombre).filter(t => tokensNombre(nombre).includes(t));
+    if (!comunes.length) return { estado: "conflicto_dni", existente };
+    const otros = await db.getTitularesDeFamiliar(existente.id);
+    await db.vincularFamiliar(existente.id, telefono, creado_por);
+    if (obra_social) await db.updateFamiliar(existente.id, { obra_social }, { soloVacios: true });
+    return { estado: "vinculado", familiar: await db.getFamiliar(existente.id), otros_titulares: otros };
+  }
+  try {
+    return { estado: "creado", familiar: await db.addFamiliar({ telefono_titular: telefono, consultorio_id, nombre, dni: d, obra_social: obra_social || null, creado_por }) };
+  } catch (e) {
+    // Carrera: otro titular lo creó en el mismo momento → se vincula
+    if (e.code === "23505") return registrarEnGrupo({ telefono, titular, nombre, dni: d, obra_social, creado_por, consultorio_id });
+    throw e;
+  }
 }
 
 // Aviso por WhatsApp a todos los miembros del equipo con teléfono cargado
@@ -364,7 +411,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       const titularNombre = patient?.nombre && patient.nombre !== "Paciente" ? patient.nombre : "la persona que escribe";
       if (dest.pedirNombre) {
         console.log(`[agent] ${name} en pausa — ${telefono}: falta el nombre de la persona ("${input.para_quien}")`);
-        return { error: `Todavía no sé quién es "${input.para_quien}". Preguntale a quien escribe el nombre completo de la persona que va a venir. Si no está en su grupo familiar, pedile sus datos igual que a un paciente nuevo según el flujo y registrala con agregar_familiar antes de buscar o agendar.` };
+        return { error: `Todavía no sé quién es "${input.para_quien}". Preguntale a quien escribe el nombre completo de la persona que va a venir. Si no está en su grupo familiar, pedile sus datos igual que a un paciente nuevo según el flujo, más su DNI, y registrala con agregar_familiar antes de buscar o agendar.` };
       }
       if (dest.ambiguo) {
         console.log(`[agent] ${name} en pausa — ${telefono}: "${input.para_quien}" es ambiguo (${dest.ambiguo.join(", ")})`);
@@ -372,9 +419,13 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       }
       if (dest.desconocido) {
         console.log(`[agent] ${name} en pausa — ${telefono}: "${input.para_quien}" no está en el grupo familiar de ${titularNombre}`);
-        return { error: `${input.para_quien} no es ${titularNombre} ni está en su grupo familiar. Si el turno es para otra persona, pedí sus datos igual que a un paciente nuevo según el flujo (nombre completo y, si el flujo la pide, obra social), de a uno, y registrala con agregar_familiar. Después buscá y agendá con su nombre en para_quien. No ofrezcas horarios todavía.` };
+        return { error: `${input.para_quien} no es ${titularNombre} ni está en su grupo familiar. Si el turno es para otra persona, pedí sus datos igual que a un paciente nuevo según el flujo (nombre completo, DNI y, si el flujo la pide, obra social), de a uno, y registrala con agregar_familiar. Después buscá y agendá con su nombre en para_quien. No ofrezcas horarios todavía.` };
       }
       familiarDestino = dest.familiar || null;
+      if (familiarDestino && !familiarDestino.dni) {
+        console.log(`[agent] ${name} en pausa — ${telefono}: ${familiarDestino.nombre} no tiene DNI cargado`);
+        return { error: `Antes de buscar o agendar para ${familiarDestino.nombre} necesito su DNI. Pedíselo y registralo con agregar_familiar (nombre "${familiarDestino.nombre}" y el DNI).` };
+      }
     }
   }
   // En una coordinación del doctor se usa la duración con la que se buscaron las opciones enviadas
@@ -462,7 +513,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       // Reprogramación: solo se puede reemplazar un turno propio del paciente (o de su grupo familiar)
       let turnoAReemplazar = null;
       if (input.reemplaza_event_id) {
-        const propios = await getPatientAppointments(telefono, null, creds);
+        const propios = await turnosVisibles(telefono, creds);
         turnoAReemplazar = propios.find(t => t.event_id === input.reemplaza_event_id) || null;
         if (!turnoAReemplazar) return { error: "El turno indicado en reemplaza_event_id no es de este paciente. Usá get_patient_appointments para obtener el event_id correcto." };
         // El turno nuevo tiene que ser para la misma persona que el que se reemplaza
@@ -531,7 +582,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
     }
     case "cancel_appointment": {
       // Solo se pueden cancelar turnos agendados con el teléfono de quien escribe
-      const propios = await getPatientAppointments(telefono, null, creds);
+      const propios = await turnosVisibles(telefono, creds);
       const turno = propios.find(t => t.event_id === input.event_id);
       if (!turno) {
         console.warn(`[agent] cancelación bloqueada — ${telefono} intentó cancelar ${input.event_id}, que no es suyo`);
@@ -553,7 +604,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       return { ...res, turno_cancelado: turno.label, paciente: turno.paciente || null, nota: `Confirmale al paciente que se canceló el turno${turno.responsable && turno.paciente ? ` de ${turno.paciente}` : ""} del ${turno.label}.` };
     }
     case "get_patient_appointments": {
-      const turnos = await getPatientAppointments(telefono, null, creds);
+      const turnos = await turnosVisibles(telefono, creds);
       if (turnos.length > 1) turnosMostrados.set(telefono, Date.now());
       return { turnos };
     }
@@ -568,28 +619,39 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       if (!patient?.nombre || patient.nombre === "Paciente") {
         return { error: "Primero preguntale a la persona que escribe su propio nombre completo y guardalo con save_patient_data. Después registrá a la persona de su grupo familiar." };
       }
-      const nombre = String(input.nombre || "").trim().replace(/\s+/g, " ");
-      if (tokensNombre(nombre).length < 2) return { error: "Necesito el nombre y el apellido de la persona que va a venir. Pedíselo." };
-      if (mismaPersona(nombre, patient.nombre)) {
-        return { error: `${nombre} es la persona que te escribe (${patient.nombre}): no hace falta registrarla. Para sus turnos usá su nombre en para_quien.` };
-      }
-      const familiares = await db.getFamiliares(telefono);
-      const existente = familiares.find(f => mismaPersona(f.nombre, nombre));
-      if (existente) {
-        const act = input.obra_social ? await db.updateFamiliar(existente.id, { obra_social: input.obra_social }, { soloVacios: true }) : existente;
-        console.log(`[familiar] ${telefono}: ${existente.nombre} ya estaba en el grupo${input.obra_social ? " (obra social completada si faltaba)" : ""}`);
-        return { ok: true, ya_estaba_registrado: true, nombre: existente.nombre, obra_social: act?.obra_social || null, nota: `${existente.nombre} ya está en el grupo familiar. Usá "${existente.nombre}" en para_quien.` };
-      }
-      if (familiares.length >= MAX_FAMILIARES) {
-        return { error: `El grupo familiar ya tiene ${familiares.length} personas. Decile que para agregar a alguien más se comunique con el consultorio.` };
-      }
-      const nuevo = await db.addFamiliar({
-        telefono_titular: telefono, consultorio_id: patient.consultorio_id || consultorio_id,
-        nombre, obra_social: input.obra_social || null, creado_por: "Mía (WhatsApp)",
+      const r = await registrarEnGrupo({
+        telefono, titular: patient, nombre: input.nombre, dni: input.dni, obra_social: input.obra_social,
+        creado_por: "Mía (WhatsApp)", consultorio_id: patient.consultorio_id || consultorio_id,
       });
-      console.log(`[familiar] ${telefono} (${patient.nombre}) agregó a ${nombre} a su grupo familiar`);
-      await avisarEquipo(consultorio_id, `👪 ${patient.nombre} (${telefono}) agregó a ${nombre}${input.obra_social ? ` (${input.obra_social})` : ""} a su grupo familiar por WhatsApp.`, perfil);
-      return { ok: true, registrado: nuevo?.nombre || nombre, obra_social: nuevo?.obra_social || null, nota: `Listo, ${nombre} quedó en el grupo familiar. Usá "${nombre}" en para_quien para buscar y agendar.` };
+      const nombre = r.familiar?.nombre || String(input.nombre || "").trim();
+      switch (r.estado) {
+        case "nombre_incompleto": return { error: "Necesito el nombre y el apellido de la persona que va a venir. Pedíselo." };
+        case "dni_invalido":      return { error: "Necesito el DNI de la persona que va a venir (7 u 8 números, sin puntos). Pedíselo de nuevo." };
+        case "es_titular":        return { error: `Esa es la persona que te escribe (${patient.nombre}): no hace falta registrarla ni pedirle el DNI. Para sus turnos usá su nombre en para_quien.` };
+        case "grupo_lleno":       return { error: `El grupo familiar ya tiene ${r.cantidad} personas. Decile que para agregar a alguien más se comunique con el consultorio.` };
+        case "dni_de_otro_del_grupo":
+          return { error: `Ese DNI ya está registrado para ${r.existente.nombre}, de su grupo familiar. Confirmá con la persona el DNI correcto de ${input.nombre}.` };
+        case "conflicto_dni": {
+          console.warn(`[familiar] ${telefono}: DNI ${db.normDni(input.dni)} ya registrado como ${r.existente.nombre}, no coincide con "${input.nombre}"`);
+          await avisarEquipo(consultorio_id, `⚠ ${patient.nombre} (${telefono}) quiso agregar a "${input.nombre}" con DNI ${db.normDni(input.dni)}, pero ese DNI ya está registrado como ${r.existente.nombre}. No se registró: revisalo en Grupos familiares.`, perfil);
+          return { error: "No pude registrar a esa persona con ese DNI. Decile que el consultorio lo va a revisar y se va a comunicar. No busques ni agendes turnos para esa persona." };
+        }
+        case "ya_estaba":
+          console.log(`[familiar] ${telefono}: ${nombre} ya estaba en el grupo (datos completados si faltaban)`);
+          return { ok: true, ya_estaba_registrado: true, nombre, obra_social: r.familiar?.obra_social || null, nota: `${nombre} ya está en el grupo familiar. Usá "${nombre}" en para_quien.` };
+        case "vinculado": {
+          const otros = (r.otros_titulares || []).map(t => `${t.nombre || "sin nombre"} (${t.telefono})`).join(", ");
+          console.log(`[familiar] ${telefono} (${patient.nombre}) vinculó a ${nombre} (DNI ${r.familiar.dni}), que ya estaba a cargo de ${otros}`);
+          await avisarEquipo(consultorio_id, `👪 ${patient.nombre} (${telefono}) agregó a ${nombre} (DNI ${r.familiar.dni}). Ya estaba en el grupo de ${otros}: quedó vinculado a los dos, sin duplicar.`, perfil);
+          // A quien escribe no se le dan datos del otro titular
+          return { ok: true, registrado: nombre, obra_social: r.familiar?.obra_social || null, nota: `Listo, ${nombre} quedó en el grupo familiar. Usá "${nombre}" en para_quien para buscar y agendar.` };
+        }
+        default: {
+          console.log(`[familiar] ${telefono} (${patient.nombre}) agregó a ${nombre} (DNI ${r.familiar.dni}) a su grupo familiar`);
+          await avisarEquipo(consultorio_id, `👪 ${patient.nombre} (${telefono}) agregó a ${nombre}${r.familiar.obra_social ? ` (${r.familiar.obra_social})` : ""}, DNI ${r.familiar.dni}, a su grupo familiar por WhatsApp.`, perfil);
+          return { ok: true, registrado: nombre, obra_social: r.familiar?.obra_social || null, nota: `Listo, ${nombre} quedó en el grupo familiar. Usá "${nombre}" en para_quien para buscar y agendar.` };
+        }
+      }
     }
     case "flag_critical_issue": {
       console.error("🚨 URGENCIA DENTAL 🚨", input.paciente_nombre || patient?.nombre, telefono, input.descripcion);
@@ -1038,7 +1100,21 @@ async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, c
   const respuesta = /^(si|si confirmo|confirmo)$/.test(norm) ? "SI" : /^no$/.test(norm) ? "NO" : null;
   if (!respuesta) return false;
   const pendientes = await db.getTurnosConRecordatorioPendiente([...new Set([...variantesTelefono(telefono), ...variantesTelefono(from)])]);
-  if (!pendientes.length) return false;
+  if (!pendientes.length || (contextId && !pendientes.some(t => (t.recordatorio_wamid || "").split(",").includes(contextId)))) {
+    // Tocó el botón de un recordatorio que ya respondió otra persona (por ejemplo, el otro padre)
+    const yaRespondido = contextId ? await db.getTurnoPorWamid(contextId).catch(() => null) : null;
+    if (yaRespondido?.respuesta) {
+      const estado = yaRespondido.estado === "confirmado" ? "ya fue confirmado" : yaRespondido.estado === "aca" ? "ya fue cancelado" : "ya fue respondido";
+      const reply = `Gracias. ${yaRespondido.familiar_id && yaRespondido.nombre ? `El turno de ${yaRespondido.nombre}` : "Ese turno"} de ${cuandoTurno(yaRespondido.inicio)} a las ${horaTurno(yaRespondido.inicio)} ${estado}. Si necesita cambiar algo, escríbanos por acá.`;
+      console.log(`[recordatorio] ${telefono} respondió ${respuesta} a un recordatorio ya respondido (turno ${yaRespondido.event_id}, ${yaRespondido.estado})`);
+      await agregarAlHistorialMia(telefono, texto, reply);
+      if (patient?.modo === "humano") return true;
+      await db.addMessage(telefono, "assistant", reply, new Date().toISOString());
+      await sendWhatsAppMessage(telefono, reply, perfil);
+      return true;
+    }
+    if (!pendientes.length) return false;
+  }
   const origen = esBoton ? "botón" : "texto";
   // "el turno de Elena Gómez de MAÑANA 15/12 a las 09:30 hs" / "su turno de MAÑANA 15/12 a las 09:30 hs"
   const describir = t => `${t.familiar_id && t.nombre ? `el turno de ${t.nombre}` : "su turno"} de ${cuandoTurno(t.inicio)} a las ${horaTurno(t.inicio)}`;
@@ -1080,6 +1156,16 @@ async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, c
     const quien = turno.familiar_id && turno.nombre ? `${titular} avisó que ${turno.nombre} NO asiste a su turno` : `${(patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : (turno.nombre || telefono)} avisó que NO asiste a su turno`;
     const aviso = `❌ ${quien} de ${cuando}${turno.practica ? ` (${turno.practica})` : ""}. Quedó como ACA y el horario se liberó${calendarOk ? "" : " — ⚠ no se pudo actualizar Calendar, revisalo a mano"}.`;
     await avisarEquipo(consultorio_id, aviso, perfil);
+    // Los otros titulares de la persona (por ejemplo, el otro padre) se enteran de la cancelación
+    if (turno.familiar_id) {
+      const otros = (await db.getTitularesDeFamiliar(turno.familiar_id).catch(() => []))
+        .filter(t => !variantesTelefono(telefono).includes(t.telefono) && !variantesTelefono(from).includes(t.telefono));
+      for (const o of otros) {
+        const msg = `Le avisamos que ${titular} canceló el turno de ${turno.nombre} de ${cuando}.`;
+        await sendWhatsAppMessage(o.telefono, msg, perfil).catch(e => console.error(`[recordatorio] no se pudo avisar a ${o.telefono}:`, e.message));
+        await db.addMessage(o.telefono, "assistant", msg, new Date().toISOString(), true, "recordatorio").catch(() => {});
+      }
+    }
   }
   await agregarAlHistorialMia(telefono, texto, reply);
   if (patient?.modo === "humano") { console.log(`[recordatorio] conversación pausada: se registró la respuesta sin contestar`); return true; }
@@ -1231,7 +1317,7 @@ app.get("/patients/list", authMiddleware, async (req, res) => {
   const [{ rows }, { rows: cnt }] = await Promise.all([
     db.pool.query(
       `SELECT p.*, COUNT(m.id)::int AS total_mensajes,
-              (SELECT COUNT(*)::int FROM familiares f WHERE f.telefono_titular = p.telefono) AS familiares
+              (SELECT COUNT(*)::int FROM familiar_titulares l WHERE l.telefono_titular = p.telefono) AS familiares
        FROM patients p LEFT JOIN messages m ON m.telefono = p.telefono
        WHERE ${where} GROUP BY p.telefono ORDER BY p.is_active ASC, p.nombre ASC
        LIMIT $${i} OFFSET $${i+1}`,
@@ -1258,7 +1344,7 @@ async function titularDelConsultorio(telefono, consultorio_id) {
 }
 async function familiarDelConsultorio(id, consultorio_id) {
   const f = await db.getFamiliar(parseInt(id));
-  return f && (await titularDelConsultorio(f.telefono_titular, consultorio_id)) ? f : null;
+  return f && String(f.consultorio_id || DEFAULT_CONSULTORIO_ID) === String(consultorio_id) ? f : null;
 }
 
 app.get("/admin/grupos-familiares", authMiddleware, async (req, res) => {
@@ -1278,18 +1364,24 @@ app.post("/patients/:telefono/familiares", authMiddleware, async (req, res) => {
     const consultorio_id = consultorioDe(req);
     const titular = await titularDelConsultorio(req.params.telefono, consultorio_id);
     if (!titular) return res.status(404).json({ ok: false, error: "Titular no encontrado" });
-    const nombre = String(req.body.nombre || "").trim().replace(/\s+/g, " ");
-    if (!nombre) return res.status(400).json({ ok: false, error: "El nombre es requerido" });
-    const existentes = await db.getFamiliares(titular.telefono);
-    const repetido = existentes.find(f => mismaPersona(f.nombre, nombre));
-    if (repetido) return res.status(409).json({ ok: false, error: `${repetido.nombre} ya está en el grupo familiar` });
     const sender = await db.getUserByEmail(req.user.email).catch(() => null);
-    const familiar = await db.addFamiliar({
-      telefono_titular: titular.telefono, consultorio_id, nombre,
-      dni: req.body.dni, obra_social: req.body.obra_social, creado_por: sender?.nombre || req.user.email,
+    const r = await registrarEnGrupo({
+      telefono: titular.telefono, titular, nombre: req.body.nombre, dni: req.body.dni, obra_social: req.body.obra_social,
+      creado_por: sender?.nombre || req.user.email, consultorio_id,
     });
-    console.log(`[familiar] ${req.user.email} agregó a ${nombre} al grupo de ${titular.nombre} (${titular.telefono})`);
-    res.json({ ok: true, familiar });
+    const errores = {
+      nombre_incompleto: [400, "Ingresá nombre y apellido"],
+      dni_invalido: [400, "El DNI es obligatorio (7 u 8 números)"],
+      es_titular: [400, "Esa persona es el titular"],
+      grupo_lleno: [400, `El grupo ya tiene ${r.cantidad} personas`],
+      ya_estaba: [409, `${r.familiar?.nombre} ya está en este grupo familiar`],
+      conflicto_dni: [409, `Ese DNI ya está registrado como ${r.existente?.nombre}. Revisá el DNI o editá esa persona.`],
+      dni_de_otro_del_grupo: [409, `Ese DNI es de ${r.existente?.nombre}, que ya está en este grupo familiar.`],
+    };
+    if (errores[r.estado]) return res.status(errores[r.estado][0]).json({ ok: false, error: errores[r.estado][1] });
+    const vinculado = r.estado === "vinculado";
+    console.log(`[familiar] ${req.user.email} ${vinculado ? "vinculó" : "agregó"} a ${r.familiar.nombre} (DNI ${r.familiar.dni}) al grupo de ${titular.nombre} (${titular.telefono})`);
+    res.json({ ok: true, familiar: r.familiar, vinculado, otros_titulares: r.otros_titulares || [] });
   } catch (err) { console.error("[POST familiares]", err.message); res.status(500).json({ ok: false, error: err.message }); }
 });
 
@@ -1299,21 +1391,33 @@ app.put("/familiares/:id", authMiddleware, async (req, res) => {
     if (!f) return res.status(404).json({ ok: false, error: "Persona no encontrada" });
     const { nombre, dni, obra_social } = req.body;
     if (nombre !== undefined && !String(nombre).trim()) return res.status(400).json({ ok: false, error: "El nombre no puede quedar vacío" });
+    if (dni !== undefined) {
+      const d = db.normDni(dni);
+      if (!d || d.length < 7 || d.length > 8) return res.status(400).json({ ok: false, error: "El DNI es obligatorio (7 u 8 números)" });
+      const otro = await db.getFamiliarPorDni(f.consultorio_id || DEFAULT_CONSULTORIO_ID, d);
+      if (otro && otro.id !== f.id) return res.status(409).json({ ok: false, error: `Ese DNI ya está registrado como ${otro.nombre}` });
+    }
     res.json({ ok: true, familiar: await db.updateFamiliar(f.id, { nombre, dni, obra_social }) });
   } catch (err) { console.error("[PUT familiares]", err.message); res.status(500).json({ ok: false, error: err.message }); }
 });
 
+// Quita a la persona del grupo de un titular (?telefono=). Si era su único titular, la persona se elimina.
 app.delete("/familiares/:id", authMiddleware, async (req, res) => {
   try {
     const f = await familiarDelConsultorio(req.params.id, consultorioDe(req));
     if (!f) return res.status(404).json({ ok: false, error: "Persona no encontrada" });
-    // Con turnos futuros no se quita: el recordatorio dejaría de decir para quién es
-    const { rows } = await db.pool.query(
-      "SELECT COUNT(*)::int AS n FROM turnos WHERE familiar_id = $1 AND inicio > NOW() AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa')", [f.id]);
-    if (rows[0].n > 0) return res.status(409).json({ ok: false, error: `${f.nombre} tiene ${rows[0].n} turno(s) futuro(s). Cancelalos antes de quitarla del grupo.` });
-    await db.deleteFamiliar(f.id);
-    console.log(`[familiar] ${req.user.email} quitó a ${f.nombre} del grupo de ${f.telefono_titular}`);
-    res.json({ ok: true });
+    const telefono = String(req.query.telefono || "");
+    const titulares = await db.getTitularesDeFamiliar(f.id);
+    if (!titulares.some(t => t.telefono === telefono)) return res.status(400).json({ ok: false, error: "Indicá de qué titular se quita" });
+    // Si es su único titular y tiene turnos futuros, no se elimina: el recordatorio no tendría a quién llegar
+    if (titulares.length === 1) {
+      const { rows } = await db.pool.query(
+        "SELECT COUNT(*)::int AS n FROM turnos WHERE familiar_id = $1 AND inicio > NOW() AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa')", [f.id]);
+      if (rows[0].n > 0) return res.status(409).json({ ok: false, error: `${f.nombre} tiene ${rows[0].n} turno(s) futuro(s). Cancelalos antes de quitarla del grupo.` });
+    }
+    const r = await db.desvincularFamiliar(f.id, telefono);
+    console.log(`[familiar] ${req.user.email} quitó a ${f.nombre} del grupo de ${telefono}${r.eliminada ? " (no quedó a cargo de nadie: eliminada)" : ""}`);
+    res.json({ ok: true, eliminada: !!r.eliminada });
   } catch (err) { console.error("[DELETE familiares]", err.message); res.status(500).json({ ok: false, error: err.message }); }
 });
 
@@ -1661,7 +1765,7 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           let familiarCoord = null;
           if (input.familiar_id) {
             familiarCoord = await db.getFamiliar(parseInt(input.familiar_id)).catch(() => null);
-            if (!familiarCoord || familiarCoord.telefono_titular !== telefono) {
+            if (!familiarCoord || !(await db.esTitularDe(familiarCoord.id, telefono))) {
               result = `Error: el familiar_id ${input.familiar_id} no pertenece al grupo familiar del teléfono ${input.telefono}. NO se envió nada. Usá buscar_paciente y copiá el familiar_id y el teléfono del titular de la misma línea.`;
               throw Object.assign(new Error(result), { yaFormateado: true });
             }
@@ -1816,7 +1920,7 @@ app.post("/appointments/manual", authMiddleware, async (req, res) => {
     let familiar = null, titular = null;
     if (req.body.familiar_id) {
       familiar = await familiarDelConsultorio(req.body.familiar_id, consultorioId);
-      if (!familiar || familiar.telefono_titular !== telefono) return res.status(400).json({ ok: false, error: "Esa persona no pertenece al grupo familiar de ese teléfono" });
+      if (!familiar || !(await db.esTitularDe(familiar.id, telefono))) return res.status(400).json({ ok: false, error: "Esa persona no pertenece al grupo familiar de ese teléfono" });
       titular = await db.getPatient(telefono);
       nombre = familiar.nombre;
     }
@@ -2436,20 +2540,33 @@ app.post("/admin/recordatorios/:eventId/enviar", authMiddleware, async (req, res
       String(parseInt(cfg.horas_confirmacion) || 4), String(parseInt(cfg.tolerancia_llegada_min) || 15),
       String(parseInt(cfg.cancelacion_anticipacion_hs) || 24), direccion,
     ];
-    const ok = await sendWhatsAppTemplate(turno.telefono, "recordatorio_turno", params, perfil, "es_AR");
-    if (!ok) return res.status(502).json({ ok: false, error: "Meta rechazó el envío. Revisá que el template recordatorio_turno esté aprobado (ver log)." });
+    // Persona del grupo familiar: el recordatorio les llega a todos sus titulares (padre y madre)
+    let destinos = [turno.telefono];
+    if (turno.familiar_id) {
+      const titulares = (await db.getTitularesDeFamiliar(turno.familiar_id).catch(() => [])).map(t => t.telefono);
+      destinos = [...new Set([turno.telefono, ...titulares])];
+    }
+    const enviadosA = [], wamids = [];
+    for (const tel of destinos) {
+      const ok = await sendWhatsAppTemplate(tel, "recordatorio_turno", params, perfil, "es_AR");
+      if (ok) { enviadosA.push(tel); wamids.push(ok); }
+    }
+    if (!enviadosA.length) return res.status(502).json({ ok: false, error: "Meta rechazó el envío. Revisá que el template recordatorio_turno esté aprobado (ver log)." });
 
     const quien = sender?.nombre || req.user.email;
-    // El id del mensaje permite saber a qué recordatorio responde el paciente cuando toca un botón
-    await db.marcarRecordatorioEnviado(turno.event_id, `enviado por ${quien}`, ok);
+    // El id de cada mensaje permite saber a qué recordatorio responde el paciente cuando toca un botón
+    await db.marcarRecordatorioEnviado(turno.event_id, `enviado por ${quien}${enviadosA.length > 1 ? ` a ${enviadosA.length} titulares` : ""}`, wamids);
     const texto = `Hola! Le escribimos del consultorio ${params[0]} para recordarle que tiene turno ${params[1]} a las ${params[2]}.\n\n👉 Por favor responda SI para confirmar o NO para cancelar.\n\n⏱️ De no recibir confirmación en las próximas ${params[3]} horas, el turno podrá ser anulado y reasignado a otro paciente.\n\n‼️ Recuerde que la tolerancia máxima de espera es de ${params[4]} minutos, pasado ese tiempo NO será atendido/a.\n\n⛔ En caso de no poder asistir, le pedimos avisar con al menos ${params[5]} hs de anticipación. De lo contrario, deberá abonar la consulta.\n\n📍 ${params[6]}\n\nMuchas gracias.`;
-    if (!(await db.getPatient(turno.telefono))) {
-      await db.upsertPatient({ telefono: turno.telefono, nombre: (!turno.familiar_id && turno.nombre) || "Paciente", consultorio_id });
+    for (const tel of enviadosA) {
+      if (!(await db.getPatient(tel))) {
+        await db.upsertPatient({ telefono: tel, nombre: (!turno.familiar_id && turno.nombre) || "Paciente", consultorio_id });
+      }
+      await db.addMessage(tel, "assistant", texto, new Date().toISOString(), true, "recordatorio");
+      await agregarAlHistorialMia(tel, "[El consultorio envió el recordatorio del turno]", texto);
     }
-    await db.addMessage(turno.telefono, "assistant", texto, new Date().toISOString(), true, "recordatorio");
-    await agregarAlHistorialMia(turno.telefono, "[El consultorio envió el recordatorio del turno]", texto);
-    console.log(`[recordatorios] enviado a ${turno.telefono} (${turno.nombre}) por ${quien} — turno ${turno.event_id}`);
-    res.json({ ok: true });
+    const fallidos = destinos.filter(t => !enviadosA.includes(t));
+    console.log(`[recordatorios] enviado a ${enviadosA.join(", ")} (${turno.nombre}) por ${quien} — turno ${turno.event_id}${fallidos.length ? ` | falló: ${fallidos.join(", ")}` : ""}`);
+    res.json({ ok: true, enviados: enviadosA.length, fallidos });
   } catch (err) {
     console.error("[POST /admin/recordatorios/enviar]", err.message);
     res.status(500).json({ ok: false, error: err.message });

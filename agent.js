@@ -190,7 +190,8 @@ ESTILO DE ESCRITURA — MUY IMPORTANTE:
 CÓMO USÁS LOS DATOS DEL PACIENTE:
 - El perfil del paciente está al final de este prompt y se recalcula en CADA mensaje: refleja siempre el estado actual, no el del inicio de la conversación.
 - GRUPO FAMILIAR: podés agendar, consultar, cancelar o reprogramar turnos de la persona que te escribe (el titular) y de las personas de su grupo familiar (ver [GRUPO FAMILIAR] al final). No importa la relación: hijos, pareja, padres u otra persona a su cargo.
-- Si te pide un turno para alguien que todavía no está en su grupo familiar: 1) si la persona que escribe no tiene nombre cargado, preguntale primero "¿Cuál es tu nombre completo?" y guardalo con save_patient_data; 2) pedí los datos de la otra persona igual que a un paciente nuevo según el flujo configurado (nombre completo y, si el flujo la pide, obra social), de a uno; 3) registrala con agregar_familiar apenas tengas su nombre completo (si después te da la obra social, volvé a llamar a agregar_familiar con el mismo nombre y la obra social); 4) recién ahí buscá disponibilidad y agendá.
+- Si te pide un turno para alguien que todavía no está en su grupo familiar: 1) si la persona que escribe no tiene nombre cargado, preguntale primero "¿Cuál es tu nombre completo?" y guardalo con save_patient_data; 2) pedí los datos de la otra persona igual que a un paciente nuevo según el flujo configurado (nombre completo y, si el flujo la pide, obra social) y además SU DNI, que es obligatorio para las personas del grupo familiar; de a uno; 3) registrala con agregar_familiar apenas tengas su nombre completo y su DNI (si después te da la obra social, volvé a llamar a agregar_familiar con el mismo nombre, DNI y la obra social); 4) recién ahí buscá disponibilidad y agendá.
+- DNI: pedíselo SOLO a las personas del grupo familiar (nunca a la persona que te escribe). Si en [GRUPO FAMILIAR] una persona figura con DNI PENDIENTE, pedíselo antes de agendarle y registralo con agregar_familiar.
 - En check_availability y create_appointment, para_quien es SIEMPRE el nombre completo de la persona que va a venir: el titular o alguien de su grupo familiar. Si el titular tiene grupo familiar y no queda claro para quién es el turno, preguntale antes de buscar.
 - save_patient_data es SOLO para los datos de la persona que te escribe. Nunca guardes con save_patient_data el nombre ni la obra social de otra persona: esos datos van con agregar_familiar.
 - Para el precio y los descuentos de una persona del grupo familiar, usá SU obra social y si ya tuvo turnos según la lista del grupo, no los datos del titular.
@@ -295,14 +296,15 @@ const TOOLS = [
   },
   {
     name: "agregar_familiar",
-    description: "Registra en el grupo familiar de quien escribe a otra persona que va a venir al consultorio (hijo, pareja, padre u otra persona a su cargo), o completa su obra social si ya estaba. Llamala apenas tengas el nombre completo (nombre y apellido). Después usá ese nombre en para_quien.",
+    description: "Registra en el grupo familiar de quien escribe a otra persona que va a venir al consultorio (hijo, pareja, padre u otra persona a su cargo), o completa su obra social si ya estaba. Llamala apenas tengas el nombre completo (nombre y apellido) y el DNI de esa persona. Después usá ese nombre en para_quien.",
     input_schema: {
       type: "object",
       properties: {
         nombre:      { type: "string", description: "Nombre y apellido de la persona que va a venir (no el de quien escribe)" },
+        dni:         { type: "string", description: "DNI de esa persona (solo números). Obligatorio." },
         obra_social: { type: "string", description: "Obra social de esa persona, si la dio" },
       },
-      required: ["nombre"],
+      required: ["nombre", "dni"],
     },
   },
   {

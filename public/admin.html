@@ -371,7 +371,7 @@
       </div>
       <button class="btn btn-primary" style="font-size:12px;padding:6px 12px" onclick="abrirFamiliarModal()">+ Agregar persona</button>
     </div>
-    <input class="modal-input" id="grpBusqueda" type="text" placeholder="Filtrar por titular, persona o teléfono…" oninput="renderGrupos()" />
+    <input class="modal-input" id="grpBusqueda" type="text" placeholder="Filtrar por titular, persona, teléfono o DNI…" oninput="renderGrupos()" />
     <div id="grpLista"><div class="turnos-empty">Cargando…</div></div>
   </div>
 
@@ -386,9 +386,10 @@
         <div id="famTitularSel" style="font-size:12px;color:#7ecbff;margin-top:4px"></div>
       </div>
       <div class="modal-field"><label class="modal-label">Nombre y apellido</label><input class="modal-input" id="famNombre" type="text" placeholder="Ej: Elena Gómez" /></div>
+      <div style="font-size:11px;color:#8696a0;margin:-4px 0 8px">El DNI identifica a la persona: si ya está en el grupo de otro titular (por ejemplo, el otro padre), se vincula a la misma persona en lugar de duplicarla.</div>
       <div class="modal-row">
         <div class="modal-field"><label class="modal-label">Obra social</label><input class="modal-input" id="famOS" type="text" /></div>
-        <div class="modal-field"><label class="modal-label">DNI</label><input class="modal-input" id="famDNI" type="text" /></div>
+        <div class="modal-field"><label class="modal-label">DNI (obligatorio)</label><input class="modal-input" id="famDNI" type="text" inputmode="numeric" placeholder="Solo números" /></div>
       </div>
       <div class="modal-actions" style="margin-top:8px">
         <button class="btn" onclick="cerrarFamiliarModal()">Cancelar</button>
@@ -2534,7 +2535,7 @@
     const lista = document.getElementById("grpLista");
     const q = (document.getElementById("grpBusqueda").value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim();
     const norm = t => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
-    const grupos = q ? _grupos.filter(g => norm(g.nombre).includes(q) || String(g.telefono).includes(q) || (g.familiares || []).some(f => norm(f.nombre).includes(q))) : _grupos;
+    const grupos = q ? _grupos.filter(g => norm(g.nombre).includes(q) || String(g.telefono).includes(q) || (g.familiares || []).some(f => norm(f.nombre).includes(q) || (f.dni && String(f.dni).includes(q)))) : _grupos;
     if (!_grupos.length) { lista.innerHTML = '<div class="turnos-empty">Todavía no hay grupos familiares. Se crean cuando un paciente pide turno para otra persona por WhatsApp, o con "+ Agregar persona".</div>'; return; }
     if (!grupos.length) { lista.innerHTML = '<div class="turnos-empty">Sin resultados.</div>'; return; }
     lista.innerHTML = grupos.map(g => `
@@ -2550,10 +2551,11 @@
           <div style="display:flex;align-items:center;gap:10px;padding:8px 0 8px 14px;border-top:1px solid #2a3942;flex-wrap:wrap">
             <div style="flex:1;min-width:160px">
               <div style="color:#e9edef">👤 ${escHtml(f.nombre)}</div>
-              <div style="font-size:11px;color:#8696a0">${f.obra_social ? escHtml(f.obra_social) : "sin obra social"}${f.dni ? " · DNI " + escHtml(f.dni) : ""} · ${f.turnos} turno${f.turnos === 1 ? "" : "s"}${f.creado_por ? " · agregado por " + escHtml(f.creado_por) : ""}</div>
+              <div style="font-size:11px;color:#8696a0">${f.dni ? "DNI " + escHtml(f.dni) : '<span style="color:#ffd166">sin DNI</span>'} · ${f.obra_social ? escHtml(f.obra_social) : "sin obra social"} · ${f.turnos} turno${f.turnos === 1 ? "" : "s"}${f.creado_por ? " · agregado por " + escHtml(f.creado_por) : ""}</div>
+              ${(f.otros_titulares || []).length ? `<div style="font-size:11px;color:#7ecbff">👪 también a cargo de ${f.otros_titulares.map(escHtml).join(", ")}</div>` : ""}
             </div>
             <button class="pac-edit-btn" data-f="${encodeURIComponent(JSON.stringify(f))}" onclick="abrirFamiliarModal(null, JSON.parse(decodeURIComponent(this.dataset.f)))">Editar</button>
-            <button class="pac-edit-btn pac-del-btn" data-id="${f.id}" data-nombre="${encodeURIComponent(f.nombre)}" onclick="quitarFamiliar(this)">Quitar</button>
+            <button class="pac-edit-btn pac-del-btn" data-id="${f.id}" data-tel="${encodeURIComponent(g.telefono)}" data-titular="${encodeURIComponent(g.nombre || g.telefono)}" data-nombre="${encodeURIComponent(f.nombre)}" data-otros="${(f.otros_titulares || []).length}" onclick="quitarFamiliar(this)">Quitar</button>
           </div>`).join("")}
       </div>`).join("");
   }
@@ -2604,6 +2606,9 @@
     const datos = { nombre, obra_social: document.getElementById("famOS").value.trim(), dni: document.getElementById("famDNI").value.trim() };
     if (!_famEdit && !_famTitular) { showToast("Elegí el titular"); return; }
     if (nombre.split(/\s+/).length < 2) { showToast("Ingresá nombre y apellido"); return; }
+    const dniNum = datos.dni.replace(/\D/g, "");
+    if (dniNum.length < 7 || dniNum.length > 8) { showToast("El DNI es obligatorio (7 u 8 números)"); return; }
+    datos.dni = dniNum;
     const btn = document.getElementById("famGuardarBtn");
     btn.disabled = true;
     try {
@@ -2612,7 +2617,9 @@
         : await fetch(`${API}/patients/${encodeURIComponent(_famTitular.telefono)}/familiares`, { method: "POST", headers: authH(), body: JSON.stringify(datos) });
       const data = await r.json().catch(() => ({}));
       if (!r.ok || !data.ok) throw new Error(data.error || `Error ${r.status}`);
-      showToast(_famEdit ? "Datos actualizados" : `${nombre} agregada al grupo familiar`);
+      showToast(_famEdit ? "Datos actualizados"
+        : data.vinculado ? `${data.familiar.nombre} ya existía (grupo de ${(data.otros_titulares || []).map(t => t.nombre).join(", ")}): quedó vinculada también a este titular`
+        : `${nombre} agregada al grupo familiar`);
       cerrarFamiliarModal();
       if (document.getElementById("gruposPanel").classList.contains("visible")) cargarGrupos();
       if (document.getElementById("pacientesPanel").classList.contains("visible")) cargarPacientes(_pacPage || 1);
@@ -2621,11 +2628,14 @@
   }
 
   async function quitarFamiliar(btn) {
-    const nombre = decodeURIComponent(btn.dataset.nombre);
-    if (!confirm(`¿Quitar a ${nombre} del grupo familiar?\n\nSus turnos pasados quedan en el historial. Si tiene turnos futuros, primero hay que cancelarlos.`)) return;
+    const nombre = decodeURIComponent(btn.dataset.nombre), titular = decodeURIComponent(btn.dataset.titular);
+    const aviso = parseInt(btn.dataset.otros) > 0
+      ? `Sigue a cargo de su otro titular.`
+      : `No está a cargo de nadie más, así que se elimina. Si tiene turnos futuros, primero hay que cancelarlos.`;
+    if (!confirm(`¿Quitar a ${nombre} del grupo de ${titular}?\n\n${aviso}`)) return;
     btn.disabled = true;
     try {
-      const r = await fetch(`${API}/familiares/${btn.dataset.id}`, { method: "DELETE", headers: authH() });
+      const r = await fetch(`${API}/familiares/${btn.dataset.id}?telefono=${btn.dataset.tel}`, { method: "DELETE", headers: authH() });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || `Error ${r.status}`);
       showToast(`${nombre} quitada del grupo`);

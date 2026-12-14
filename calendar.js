@@ -74,7 +74,8 @@ async function findPatientByIdentifier(telefono, dni, creds) {
 /**
  * Busca turnos futuros de un paciente por teléfono o DNI.
  */
-async function getPatientAppointments(telefono, dni, creds) {
+async function getPatientAppointments(telefono, dni, creds, extraEventIds = []) {
+  const extra = new Set(extraEventIds || []);
   const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
   const auth = getAuthClient(sa);
   const calendar = google.calendar({ version: "v3", auth });
@@ -98,7 +99,8 @@ async function getPatientAppointments(telefono, dni, creds) {
   // Solo por teléfono: el DNI se carga a mano y no identifica a quien escribe
   const encontrados = eventos.filter((ev) => {
     const desc = ev.description || "";
-    const matchTel = telefono && desc.includes(`Teléfono: ${telefono}`) && ev.transparency !== "transparent";
+    // Por teléfono, o porque es un turno de una persona del grupo familiar de este titular (pedido desde otro teléfono)
+    const matchTel = (telefono && desc.includes(`Teléfono: ${telefono}`) || extra.has(ev.id)) && ev.transparency !== "transparent";
     if (matchTel) console.log(`[getPatientAppointments] match: ${ev.summary} | ${ev.start?.dateTime}`);
     return matchTel;
   });

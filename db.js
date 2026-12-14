@@ -325,6 +325,31 @@ async function initDB() {
     ALTER TABLE pending_tasks ADD COLUMN IF NOT EXISTS familiar_id INTEGER REFERENCES familiares(id) ON DELETE SET NULL;
   `).catch(e => console.log("[db] migracion familiares:", e.message));
 
+  // Una persona del grupo familiar puede estar a cargo de varios titulares (padre y madre): vínculos N:N.
+  // La persona se identifica por su DNI (único por consultorio).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS familiar_titulares (
+      familiar_id      INTEGER NOT NULL REFERENCES familiares(id) ON DELETE CASCADE,
+      telefono_titular TEXT NOT NULL REFERENCES patients(telefono) ON DELETE CASCADE ON UPDATE CASCADE,
+      creado_por       TEXT,
+      created_at       TIMESTAMPTZ DEFAULT NOW(),
+      PRIMARY KEY (familiar_id, telefono_titular)
+    );
+    CREATE INDEX IF NOT EXISTS idx_familiar_titulares_tel ON familiar_titulares(telefono_titular);
+    INSERT INTO familiar_titulares (familiar_id, telefono_titular, creado_por, created_at)
+      SELECT f.id, f.telefono_titular, f.creado_por, f.created_at FROM familiares f
+      WHERE f.telefono_titular IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM familiar_titulares l WHERE l.familiar_id = f.id)
+      ON CONFLICT DO NOTHING;
+    ALTER TABLE familiares ALTER COLUMN telefono_titular DROP NOT NULL;
+    ALTER TABLE familiares DROP CONSTRAINT IF EXISTS familiares_telefono_titular_fkey;
+    ALTER TABLE familiares ADD CONSTRAINT familiares_telefono_titular_fkey
+      FOREIGN KEY (telefono_titular) REFERENCES patients(telefono) ON DELETE SET NULL ON UPDATE CASCADE;
+    UPDATE familiares SET dni = NULLIF(regexp_replace(dni, '\\D', '', 'g'), '') WHERE dni IS NOT NULL AND dni !~ '^\\d+$';
+  `).catch(e => console.log("[db] migracion familiar_titulares:", e.message));
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_familiares_dni ON familiares (COALESCE(consultorio_id, 1), dni) WHERE dni IS NOT NULL`)
+    .catch(e => console.log("[db] migracion DNI único de familiares (¿DNI repetidos?):", e.message));
+
   // Historial de conversaciones del equipo con Mía (coordinaciones)
   await pool.query(`
     CREATE TABLE IF NOT EXISTS admin_mia_log (
@@ -691,7 +716,7 @@ async function marcarRecordatorioEnviado(event_id, detalle, wamid = null) {
   if (!USE_DB) return null;
   const { rows } = await pool.query(
     "UPDATE turnos SET recordatorio_enviado_at = NOW(), recordatorio_wamid = COALESCE($2, recordatorio_wamid), updated_at = NOW() WHERE event_id = $1 RETURNING *",
-    [event_id, typeof wamid === "string" ? wamid : null]);
+    [event_id, [].concat(wamid || []).filter(w => typeof w === "string").join(",") || null]);
   if (rows[0]) await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, 'recordatorio', $2)", [rows[0].id, detalle || null]);
   return rows[0] || null;
 }
@@ -722,18 +747,19 @@ async function getTurnoConRecordatorioPendiente(telefonos) {
 async function tieneTurnoFuturo(telefonos) {
   if (!USE_DB) return false;
   const { rows } = await pool.query(
-    `SELECT 1 FROM turnos WHERE telefono = ANY($1::text[]) AND inicio > NOW()
+    `SELECT 1 FROM turnos WHERE (telefono = ANY($1::text[]) OR familiar_id IN (SELECT familiar_id FROM familiar_titulares WHERE telefono_titular = ANY($1::text[]))) AND inicio > NOW()
        AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa') LIMIT 1`,
     [[].concat(telefonos).map(String)]);
   return rows.length > 0;
 }
 
-// Todos los turnos futuros de estos teléfonos con recordatorio enviado y sin respuesta (el más reciente primero)
+// Turnos futuros con recordatorio enviado y sin respuesta de estos teléfonos o de las personas a su cargo
+// (el recordatorio de un integrante del grupo les llega a todos sus titulares)
 async function getTurnosConRecordatorioPendiente(telefonos) {
   if (!USE_DB) return [];
   const { rows } = await pool.query(
     `SELECT * FROM turnos
-     WHERE telefono = ANY($1::text[]) AND recordatorio_enviado_at IS NOT NULL AND respuesta IS NULL
+     WHERE (telefono = ANY($1::text[]) OR familiar_id IN (SELECT familiar_id FROM familiar_titulares WHERE telefono_titular = ANY($1::text[]))) AND recordatorio_enviado_at IS NOT NULL AND respuesta IS NULL
        AND inicio > NOW() AND estado NOT IN ('cancelado', 'reprogramado', 'aca')
      ORDER BY recordatorio_enviado_at DESC`,
     [[].concat(telefonos).map(String)]);
@@ -741,12 +767,21 @@ async function getTurnosConRecordatorioPendiente(telefonos) {
 }
 
 // ─── Grupo familiar ───────────────────────────────────────────
+// familiares = personas (sin WhatsApp propio), identificadas por DNI único por consultorio.
+// familiar_titulares = vínculos persona ↔ titular (un hijo puede estar a cargo del padre y de la madre).
+const normDni = d => String(d || "").replace(/\D/g, "") || null;
+const TURNOS_PERSONA = `(SELECT COUNT(*)::int FROM turnos t WHERE t.familiar_id = f.id AND t.estado NOT IN ('cancelado', 'reprogramado'))`;
+
+// Personas a cargo de un titular
 async function getFamiliares(telefono_titular) {
   if (!USE_DB) return [];
   const { rows } = await pool.query(
-    `SELECT f.*,
-            (SELECT COUNT(*)::int FROM turnos t WHERE t.familiar_id = f.id AND t.estado NOT IN ('cancelado', 'reprogramado')) AS turnos
-     FROM familiares f WHERE f.telefono_titular = $1 ORDER BY f.nombre`, [telefono_titular]);
+    `SELECT f.*, ${TURNOS_PERSONA} AS turnos,
+            (SELECT COALESCE(json_agg(json_build_object('telefono', p2.telefono, 'nombre', p2.nombre) ORDER BY p2.nombre), '[]'::json)
+               FROM familiar_titulares l2 JOIN patients p2 ON p2.telefono = l2.telefono_titular
+              WHERE l2.familiar_id = f.id AND l2.telefono_titular <> $1) AS otros_titulares
+     FROM familiar_titulares l JOIN familiares f ON f.id = l.familiar_id
+     WHERE l.telefono_titular = $1 ORDER BY f.nombre`, [telefono_titular]);
   return rows;
 }
 
@@ -756,13 +791,56 @@ async function getFamiliar(id) {
   return rows[0] || null;
 }
 
+async function getFamiliarPorDni(consultorio_id, dni) {
+  const d = normDni(dni);
+  if (!USE_DB || !d) return null;
+  const { rows } = await pool.query("SELECT * FROM familiares WHERE COALESCE(consultorio_id, 1) = $1 AND dni = $2", [consultorio_id || 1, d]);
+  return rows[0] || null;
+}
+
+// Titulares (teléfono y nombre) de una persona
+async function getTitularesDeFamiliar(familiar_id) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT l.telefono_titular AS telefono, p.nombre FROM familiar_titulares l
+     JOIN patients p ON p.telefono = l.telefono_titular WHERE l.familiar_id = $1 ORDER BY l.created_at`, [familiar_id]);
+  return rows;
+}
+
+async function esTitularDe(familiar_id, telefonos) {
+  if (!USE_DB || !familiar_id) return false;
+  const { rows } = await pool.query(
+    "SELECT 1 FROM familiar_titulares WHERE familiar_id = $1 AND telefono_titular = ANY($2::text[])",
+    [familiar_id, [].concat(telefonos).map(String)]);
+  return rows.length > 0;
+}
+
+// Crea la persona y la vincula al titular
 async function addFamiliar({ telefono_titular, consultorio_id, nombre, dni, obra_social, creado_por }) {
   if (!USE_DB) return null;
   const { rows } = await pool.query(
     `INSERT INTO familiares (telefono_titular, consultorio_id, nombre, dni, obra_social, creado_por)
      VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-    [telefono_titular, consultorio_id || null, nombre, dni || null, obra_social || null, creado_por || null]);
+    [telefono_titular, consultorio_id || null, nombre, normDni(dni), obra_social || null, creado_por || null]);
+  await vincularFamiliar(rows[0].id, telefono_titular, creado_por);
   return rows[0];
+}
+
+async function vincularFamiliar(familiar_id, telefono_titular, creado_por) {
+  if (!USE_DB) return null;
+  await pool.query(
+    "INSERT INTO familiar_titulares (familiar_id, telefono_titular, creado_por) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    [familiar_id, telefono_titular, creado_por || null]);
+}
+
+// Saca a la persona del grupo de un titular. Si no queda a cargo de nadie, se elimina.
+async function desvincularFamiliar(familiar_id, telefono_titular) {
+  if (!USE_DB) return { ok: false };
+  const { rowCount } = await pool.query("DELETE FROM familiar_titulares WHERE familiar_id = $1 AND telefono_titular = $2", [familiar_id, telefono_titular]);
+  if (!rowCount) return { ok: false };
+  const { rows } = await pool.query("SELECT COUNT(*)::int AS n FROM familiar_titulares WHERE familiar_id = $1", [familiar_id]);
+  if (rows[0].n === 0) { await pool.query("DELETE FROM familiares WHERE id = $1", [familiar_id]); return { ok: true, eliminada: true }; }
+  return { ok: true, eliminada: false };
 }
 
 // soloVacios: solo completa campos vacíos (lo usa Mía); el panel puede editar todo
@@ -775,7 +853,7 @@ async function updateFamiliar(id, { nombre, dni, obra_social }, { soloVacios = f
     sets.push(soloVacios ? `${col} = COALESCE(NULLIF(${col}, ''), $${vals.length})` : `${col} = $${vals.length}`);
   };
   if (nombre !== undefined && String(nombre).trim()) campo("nombre", String(nombre).trim());
-  campo("dni", dni === undefined ? undefined : (dni ? String(dni).trim() : null));
+  campo("dni", dni === undefined ? undefined : normDni(dni));
   campo("obra_social", obra_social === undefined ? undefined : (obra_social ? String(obra_social).trim() : null));
   vals.push(id);
   const { rows } = await pool.query(`UPDATE familiares SET ${sets.join(", ")} WHERE id = $${vals.length} RETURNING *`, vals);
@@ -788,6 +866,23 @@ async function deleteFamiliar(id) {
   return rowCount > 0;
 }
 
+// Turnos futuros vigentes de estas personas (para que cualquiera de sus titulares los vea)
+async function getEventosFuturosDeFamiliares(ids) {
+  if (!USE_DB || !ids?.length) return [];
+  const { rows } = await pool.query(
+    `SELECT event_id FROM turnos WHERE familiar_id = ANY($1::int[]) AND inicio > NOW()
+       AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa')`, [ids]);
+  return rows.map(r => r.event_id);
+}
+
+// Turno al que pertenece un mensaje de recordatorio (para respuestas tardías)
+async function getTurnoPorWamid(wamid) {
+  if (!USE_DB || !wamid) return null;
+  const { rows } = await pool.query(
+    "SELECT * FROM turnos WHERE $1 = ANY(string_to_array(recordatorio_wamid, ',')) LIMIT 1", [wamid]);
+  return rows[0] || null;
+}
+
 // Titulares que tienen al menos una persona a cargo, con su grupo
 async function getGruposFamiliares(consultorio_id) {
   if (!USE_DB) return [];
@@ -795,26 +890,33 @@ async function getGruposFamiliares(consultorio_id) {
     `SELECT p.telefono, p.nombre, p.obra_social,
             json_agg(json_build_object(
               'id', f.id, 'nombre', f.nombre, 'dni', f.dni, 'obra_social', f.obra_social,
-              'creado_por', f.creado_por, 'created_at', f.created_at,
-              'turnos', (SELECT COUNT(*)::int FROM turnos t WHERE t.familiar_id = f.id AND t.estado NOT IN ('cancelado', 'reprogramado'))
+              'creado_por', l.creado_por, 'created_at', l.created_at, 'turnos', ${TURNOS_PERSONA},
+              'otros_titulares', (SELECT COALESCE(json_agg(p2.nombre ORDER BY p2.nombre), '[]'::json)
+                                    FROM familiar_titulares l2 JOIN patients p2 ON p2.telefono = l2.telefono_titular
+                                   WHERE l2.familiar_id = f.id AND l2.telefono_titular <> p.telefono)
             ) ORDER BY f.nombre) AS familiares
-     FROM familiares f JOIN patients p ON p.telefono = f.telefono_titular
+     FROM familiar_titulares l
+     JOIN familiares f ON f.id = l.familiar_id
+     JOIN patients p ON p.telefono = l.telefono_titular
      WHERE COALESCE(p.consultorio_id, 1) = $1
      GROUP BY p.telefono, p.nombre, p.obra_social
      ORDER BY p.nombre`, [consultorio_id]);
   return rows;
 }
 
-// Búsqueda por nombre de personas a cargo (panel y Admin Mía), sin distinguir tildes
+// Búsqueda por nombre o DNI de personas a cargo (panel y Admin Mía), sin distinguir tildes. Una fila por titular.
 async function searchFamiliares(q, consultorio_id) {
   if (!USE_DB) return [];
   const { rows } = await pool.query(
-    `SELECT f.id AS familiar_id, f.nombre, f.dni, f.obra_social, f.telefono_titular AS telefono, p.nombre AS titular_nombre
-     FROM familiares f JOIN patients p ON p.telefono = f.telefono_titular
+    `SELECT f.id AS familiar_id, f.nombre, f.dni, f.obra_social, l.telefono_titular AS telefono, p.nombre AS titular_nombre
+     FROM familiar_titulares l
+     JOIN familiares f ON f.id = l.familiar_id
+     JOIN patients p ON p.telefono = l.telefono_titular
      WHERE COALESCE(p.consultorio_id, 1) = $1
-       AND translate(lower(f.nombre), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou')
-           LIKE '%' || translate(lower($2), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou') || '%'
-     ORDER BY f.nombre LIMIT 8`, [consultorio_id, q]);
+       AND (translate(lower(f.nombre), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou')
+              LIKE '%' || translate(lower($2), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou') || '%'
+            OR (f.dni IS NOT NULL AND length(regexp_replace($2, '\\D', '', 'g')) >= 6 AND f.dni = regexp_replace($2, '\\D', '', 'g')))
+     ORDER BY f.nombre, p.nombre LIMIT 12`, [consultorio_id, q]);
   return rows;
 }
 
@@ -857,7 +959,8 @@ async function deletePatientCascade(telefono, consultorio_id) {
     await client.query("DELETE FROM messages       WHERE telefono = $1", [telefono]);
     await client.query("DELETE FROM claude_history WHERE telefono = $1", [telefono]);
     await client.query("DELETE FROM pending_tasks  WHERE telefono = $1", [telefono]);
-    await client.query("DELETE FROM familiares     WHERE telefono_titular = $1", [telefono]);
+    await client.query("DELETE FROM familiar_titulares WHERE telefono_titular = $1", [telefono]);
+    await client.query("DELETE FROM familiares f WHERE NOT EXISTS (SELECT 1 FROM familiar_titulares l WHERE l.familiar_id = f.id)");
     await client.query("DELETE FROM patients       WHERE telefono = $1", [telefono]);
     await client.query("COMMIT");
     return true;
@@ -934,6 +1037,7 @@ async function updatePatientFull(oldTelefono, { nombre, telefono: newTelefono, o
       `, [tel, nombre || null, dni || null, obra_social || null, is_active !== undefined ? is_active : true, oldTelefono]);
       await client.query("UPDATE messages      SET telefono = $1 WHERE telefono = $2", [tel, oldTelefono]);
       await client.query("UPDATE claude_history SET telefono = $1 WHERE telefono = $2", [tel, oldTelefono]);
+      await client.query("UPDATE familiar_titulares SET telefono_titular = $1 WHERE telefono_titular = $2", [tel, oldTelefono]);
       await client.query("UPDATE familiares SET telefono_titular = $1 WHERE telefono_titular = $2", [tel, oldTelefono]);
       await client.query("DELETE FROM patients WHERE telefono = $1", [oldTelefono]);
       await client.query("COMMIT");
@@ -1322,6 +1426,8 @@ module.exports = {
   registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getNovedadesDelDia,
   // grupo familiar
   getFamiliares, getFamiliar, addFamiliar, updateFamiliar, deleteFamiliar, getGruposFamiliares, searchFamiliares,
+  getFamiliarPorDni, getTitularesDeFamiliar, esTitularDe, vincularFamiliar, desvincularFamiliar,
+  getEventosFuturosDeFamiliares, getTurnoPorWamid, normDni,
   // vcf import + patient update
   bulkImportPatients, updatePatientFull,
   // auth
