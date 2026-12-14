@@ -2887,7 +2887,7 @@
           </div>
           <div class="turno-actions">
             ${t.telefono
-              ? `<button class="btn-recordatorio" id="btnRec_${t.id}" onclick="enviarRecordatorio('${escHtml(t.id)}','${escHtml(t.telefono)}','${escHtml(t.nombre||"")}','${escHtml(t.hora)}','${escHtml(t.practica||"")}','${turnosFechaActual}','${encodeURIComponent(t.responsable||"")}')">Recordatorio</button>`
+              ? `<button class="btn-recordatorio" id="btnRec_${t.id}" onclick="enviarRecordatorio('${escHtml(t.id)}','${escHtml(t.telefono)}','${escHtml(t.nombre||"")}','${escHtml(t.hora)}','${escHtml(t.practica||"")}','${turnosFechaActual}','${encodeURIComponent(t.responsable||"")}','${encodeURIComponent(t.inicio||"")}')">Recordatorio</button>`
               : `<button class="btn-recordatorio" disabled title="Sin teléfono">Sin tel.</button>`
             }
             ${t.telefono ? `<button class="btn-del-turno" data-id="${encodeURIComponent(t.id)}" data-nombre="${encodeURIComponent(t.nombre || "")}" data-hora="${encodeURIComponent(t.hora || "")}" onclick="eliminarTurno(this)">Eliminar</button>` : ""}
@@ -2926,18 +2926,20 @@
     } catch { showToast("Error de conexión"); btn.disabled = false; btn.textContent = "Eliminar"; }
   }
 
-  async function enviarRecordatorio(id, telefono, nombre, hora, practica, fecha, responsable) {
+  async function enviarRecordatorio(id, telefono, nombre, hora, practica, fecha, responsable, inicio) {
     responsable = decodeURIComponent(responsable || "");
+    inicio = decodeURIComponent(inicio || "");
     const btn = document.getElementById(`btnRec_${id}`);
     if (!btn) return;
     btn.disabled = true; btn.textContent = "Enviando...";
     try {
       const r = await fetch(`${API}/appointments/reminder`, {
         method: "POST", headers: { ...authH(), "Content-Type": "application/json" },
-        body: JSON.stringify({ telefono, nombre, hora, practica, fecha, ...(responsable ? { responsable } : {}) }),
+        body: JSON.stringify({ telefono, nombre, hora, practica, fecha, event_id: id, ...(inicio ? { inicio } : {}), ...(responsable ? { responsable } : {}) }),
       }).then(x => x.json());
       if (r.ok) {
         btn.textContent = "✓ Enviado"; btn.style.background = "#2a3942";
+        if (r.template === false && r.aviso) showToast(`Se envió como texto común: ${r.aviso}`);
         loadPatients(); // refrescar lista de conversaciones
       } else { btn.disabled = false; btn.textContent = "Recordatorio"; showToast("Error: " + (r.error || "no se pudo enviar")); }
     } catch { btn.disabled = false; btn.textContent = "Recordatorio"; showToast("Error de conexión"); }
