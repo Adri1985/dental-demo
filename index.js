@@ -2124,6 +2124,8 @@ app.post("/appointments/reminder", authMiddleware, async (req, res) => {
     // Con el id del evento se usa el template recordatorio_turno (igual que Notificaciones: SI/NO, grupo familiar).
     // Si no se puede (falta la dirección, Meta lo rechaza), sigue abajo con el mensaje de texto de siempre.
     let motivoTexto = null;
+    console.log(`[recordatorios] botón Turnos — ${telefono} | event_id: ${event_id || "NO VINO (panel desactualizado)"}`);
+    if (!event_id) motivoTexto = "el panel está desactualizado: recargalo";
     if (event_id) {
       try {
         let turno = await db.getTurnoByEvent(event_id);
