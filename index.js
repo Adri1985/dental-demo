@@ -598,8 +598,13 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
           turnos: propios.map(t => ({ event_id: t.event_id, turno: t.label, titulo: t.titulo })),
         };
       }
-      const res = await cancelAppointment({ event_id: input.event_id, creds });
-      turnosMostrados.delete(telefono);
+      let res;
+      try { res = await cancelAppointment({ event_id: input.event_id, creds }); }
+      catch (e) {
+        console.error(`[agent] error cancelando ${input.event_id} en Calendar:`, e.message);
+        return { ok: false, error: `No se pudo cancelar el turno del ${turno.label} en el calendario. No le digas que se canceló.` };
+      }
+      // La marca de "ya vio la lista" se mantiene (30 min): el paciente puede pedir cancelar varios a la vez
       await db.cambiarEstadoTurno(input.event_id, "cancelado", "cancelado por el paciente por WhatsApp").catch(() => {});
       return { ...res, turno_cancelado: turno.label, paciente: turno.paciente || null, nota: `Confirmale al paciente que se canceló el turno${turno.responsable && turno.paciente ? ` de ${turno.paciente}` : ""} del ${turno.label}.` };
     }
@@ -801,6 +806,8 @@ ${importanteCtx}`;
 
   // Qué pasó realmente en este mensaje: se usa para no confirmar turnos que no existen
   let intentosAgendar = 0, turnosCreados = 0, consultoTurnos = false, buscoDisponibilidad = false, registroFamiliar = false;
+  // Cancelaciones de este mensaje: las que fallaron (event_id → error) y las que se hicieron
+  const cancelFallidas = new Map(), canceladas = [];
 
   console.log(`[agent] stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
 
@@ -809,6 +816,13 @@ ${importanteCtx}`;
   const afirmaConfirmacion = txt => String(txt).split(/(?<=[.!?\n])/).map(f => f.trim())
     .filter(f => f && !f.endsWith("?") && !f.startsWith("¿")).some(f => CONFIRMA_TURNO_RE.test(f) && !NIEGA_RE.test(f));
   const NIEGA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr|qued|est[aá]|fue\s+posible)|\b(todav[ií]a|a[uú]n)\s+no\b|\bno\s+(he|hemos|lo|la|te|le|les)?\s*(agend|confirm|reserv)|\bsin\s+(agendar|confirmar|reservar)|\bantes\s+de\s+(agendar|confirmar|reservar)/i;
+  // Afirma una cancelación ("se canceló", "eliminé", "quedó anulado") sin admitir que alguna falló
+  // (sin \b al final: en JS "\b" no reconoce letras con tilde como parte de la palabra)
+  const CANCELA_RE = /cancel(é|ó|aron|amos|ado|ada|ados|adas)(?![a-záéíóúñ])|elimin(é|ó|aron|ado|ada|ados|adas)(?![a-záéíóúñ])|anul(é|ó|aron|ado|ada)(?![a-záéíóúñ])|dad[oa]s?\s+de\s+baja/i;
+  const ADMITE_FALLA_RE = /\bno\s+(pude|pudimos|se\s+pudo|logr\w*|fue\s+posible)\b|\bno\s+se\s+(cancel|elimin|anul)|\b(todav[ií]a|a[uú]n)\s+(no|est[aá]|sigue)|\bsigue\s+(agendad|vigente|en\s+pie|estando)|\bqued[aó]\s+pendiente/i;
+  const afirmaCancelacion = txt => String(txt).split(/(?<=[.!?\n])/).map(f => f.trim())
+    .filter(f => f && !f.endsWith("?") && !f.startsWith("¿")).some(f => CANCELA_RE.test(f));
+  let cancelacionFalsa = false;
   let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false, turnoExistente = null;
   let idxReintento = -1; // mensajes internos del reintento, que no se guardan en el historial
 
@@ -845,6 +859,10 @@ ${importanteCtx}`;
         if (block.name === "create_appointment") {
           intentosAgendar++;
           if (resultado?.event_id) turnosCreados++;
+        }
+        if (block.name === "cancel_appointment") {
+          if (resultado?.error || resultado?.ok === false) cancelFallidas.set(block.input.event_id, resultado?.error || "error");
+          else { cancelFallidas.delete(block.input.event_id); canceladas.push(resultado?.paciente ? `el turno de ${resultado.paciente} del ${resultado.turno_cancelado}` : `el turno del ${resultado?.turno_cancelado}`); }
         }
         if (block.name === "get_patient_appointments") consultoTurnos = true;
         if (block.name === "check_availability") buscoDisponibilidad = true;
@@ -896,6 +914,23 @@ ${importanteCtx}`;
     await nombraPersonaSinTurno(finalText, telefono).catch(() => false));
   turnoFalso = afirmaTurno && (intentosAgendar > 0 || (!!pendingTask && !consultoTurnos) || (enReserva && !consultoTurnos) || (!consultoTurnos && !turnoExistente));
 
+  // Dice que canceló, pero alguna cancelación de este mensaje no se hizo
+  cancelacionFalsa = cancelFallidas.size > 0 && afirmaCancelacion(finalText) && !ADMITE_FALLA_RE.test(finalText);
+  if (!turnoFalso && cancelacionFalsa && ronda === 0) {
+    const fallas = [...cancelFallidas].map(([id, err]) => `event_id ${id}: ${String(err).slice(0, 160)}`).join(" | ");
+    console.warn(`[agent] dijo que canceló pero ${cancelFallidas.size} cancelación(es) fallaron — se le pide corregir | ${telefono}: "${finalText.slice(0, 200)}"`);
+    idxReintento = claudeHistory.length;
+    claudeHistory.push({ role: "assistant", content: response.content });
+    claudeHistory.push({ role: "user", content: `[sistema, el paciente no ve este mensaje] Le dijiste al paciente que se cancelaron turnos, pero estas cancelaciones NO se hicieron: ${fallas}.${canceladas.length ? ` Sí se cancelaron: ${canceladas.join("; ")}.` : ""} Si el paciente pidió cancelar esos turnos, volvé a llamar ahora a cancel_appointment con su event_id. Si no se puede, decile la verdad: qué se canceló y qué no. Nunca digas que se canceló un turno que cancel_appointment no canceló.` });
+    response = await anthropic.messages.create({
+      model: claudeModel, max_tokens: 1024,
+      system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
+      tools: TOOLS, messages: claudeHistory,
+    });
+    console.log(`[agent] (reintento cancelación) stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
+    continue;
+  }
+
   // Primera vez: antes de responderle al paciente, se le pide al modelo que agende de verdad
   if (turnoFalso && ronda === 0) {
     console.warn(`[agent] confirmó sin agendar (intentos=${intentosAgendar}) — se le pide que agende antes de responder | ${telefono}: "${finalText.slice(0, 200)}"`);
@@ -928,8 +963,22 @@ ${importanteCtx}`;
     }
   }
 
+  // Si después del reintento sigue diciendo que canceló algo que no se canceló: se le dice la verdad al paciente
+  if (!turnoFalso && cancelacionFalsa) {
+    const pendientes = [];
+    for (const id of cancelFallidas.keys()) {
+      const t = await db.getTurnoByEvent(id).catch(() => null);
+      pendientes.push(t ? `el turno ${t.familiar_id && t.nombre ? `de ${t.nombre} ` : ""}${cuandoTurno(t.inicio)} a las ${horaTurno(t.inicio)}` : "uno de los turnos");
+    }
+    console.error(`[agent] CANCELACIÓN FALSA BLOQUEADA — ${telefono} | fallidas=${cancelFallidas.size} | texto: "${finalText.slice(0, 160)}"`);
+    finalText = `${canceladas.length ? `Listo, cancelé ${canceladas.join(" y ")}. ` : ""}No pude cancelar ${pendientes.join(" ni ")}: ya le avisé al consultorio para que lo revise.`;
+    await db.setPatientAlerta(telefono, true).catch(() => {});
+    const nombre = (await db.getPatient(telefono).catch(() => null))?.nombre || telefono;
+    await avisarEquipo(consultorio_id, `⚠ Mía no pudo cancelar ${pendientes.join(" ni ")} de ${nombre} (${telefono}). Revisá la conversación y cancelalo a mano si corresponde.`, perfil);
+  }
+
   console.log(`[agent] respuesta: "${finalText.slice(0, 200)}${finalText.length > 200 ? "…" : ""}`);
-  claudeHistory.push({ role: "assistant", content: (turnoFalso || reescrito) ? [{ type: "text", text: finalText }] : response.content });
+  claudeHistory.push({ role: "assistant", content: (turnoFalso || reescrito || cancelacionFalsa) ? [{ type: "text", text: finalText }] : response.content });
   await db.saveClaudeHistory(telefono, claudeHistory);
   return finalText;
 }
