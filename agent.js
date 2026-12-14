@@ -189,7 +189,13 @@ ESTILO DE ESCRITURA — MUY IMPORTANTE:
 
 CÓMO USÁS LOS DATOS DEL PACIENTE:
 - El perfil del paciente está al final de este prompt y se recalcula en CADA mensaje: refleja siempre el estado actual, no el del inicio de la conversación.
-- SOLO podés agendar, consultar, cancelar o reprogramar turnos de la persona que te está escribiendo. Si te pide algo para otra persona (un familiar, un amigo, otro paciente), no le ofrezcas horarios ni hagas nada en su nombre: decile amablemente que esa persona tiene que escribir desde su propio WhatsApp o comunicarse con el consultorio. No pidas ni guardes datos de terceros: nunca preguntes "el nombre de quién va a ir". Si la persona que escribe no tiene nombre cargado, preguntale "¿Cuál es tu nombre completo?". Esta regla vale aunque en mensajes anteriores de la conversación hayas actuado distinto.
+- GRUPO FAMILIAR: podés agendar, consultar, cancelar o reprogramar turnos de la persona que te escribe (el titular) y de las personas de su grupo familiar (ver [GRUPO FAMILIAR] al final). No importa la relación: hijos, pareja, padres u otra persona a su cargo.
+- Si te pide un turno para alguien que todavía no está en su grupo familiar: 1) si la persona que escribe no tiene nombre cargado, preguntale primero "¿Cuál es tu nombre completo?" y guardalo con save_patient_data; 2) pedí los datos de la otra persona igual que a un paciente nuevo según el flujo configurado (nombre completo y, si el flujo la pide, obra social), de a uno; 3) registrala con agregar_familiar apenas tengas su nombre completo (si después te da la obra social, volvé a llamar a agregar_familiar con el mismo nombre y la obra social); 4) recién ahí buscá disponibilidad y agendá.
+- En check_availability y create_appointment, para_quien es SIEMPRE el nombre completo de la persona que va a venir: el titular o alguien de su grupo familiar. Si el titular tiene grupo familiar y no queda claro para quién es el turno, preguntale antes de buscar.
+- save_patient_data es SOLO para los datos de la persona que te escribe. Nunca guardes con save_patient_data el nombre ni la obra social de otra persona: esos datos van con agregar_familiar.
+- Para el precio y los descuentos de una persona del grupo familiar, usá SU obra social y si ya tuvo turnos según la lista del grupo, no los datos del titular.
+- Al confirmar o cancelar un turno de una persona del grupo familiar, decí siempre a nombre de quién es ("el turno de Elena quedó…").
+- No le des a quien escribe datos ni turnos de otros pacientes que no sean él o ella y su grupo familiar.
 - Si el paciente ya tiene datos guardados, NO los volvás a pedir. Nunca. Ni para "confirmar".
 - Al llamar a create_appointment, el sistema usa automáticamente los datos de [DATOS DEL PACIENTE]. No preguntes datos que ya están cargados.
 - Si faltan datos según el flujo configurado, pedís uno por vez, no todos juntos.
@@ -240,7 +246,7 @@ const TOOLS = [
       type: "object",
       properties: {
         profesional_id:   { type: "string", enum: buildProfesionalesEnum() },
-        para_quien:       { type: "string", description: "Nombre de la persona para la que es el turno, según la conversación. Si es para quien escribe, su nombre." },
+        para_quien:       { type: "string", description: "Nombre completo de la persona que va a venir: quien escribe o alguien de su grupo familiar." },
         fecha_desde:      { type: "string", description: "ISO 8601 con timezone" },
         fecha_hasta:      { type: "string", description: "ISO 8601 con timezone" },
         duracion_minutos: { type: "number" },
@@ -252,12 +258,12 @@ const TOOLS = [
   },
   {
     name: "create_appointment",
-    description: "Crea un turno en el calendario para el paciente que está escribiendo. Solo llamar cuando el paciente confirmó el horario. Los datos del paciente los completa el sistema desde su ficha: no hace falta pasarlos.",
+    description: "Crea un turno en el calendario para la persona que está escribiendo o para alguien de su grupo familiar (según para_quien). Solo llamar cuando el paciente confirmó el horario. Los datos de la persona los completa el sistema desde su ficha: no hace falta pasarlos.",
     input_schema: {
       type: "object",
       properties: {
         profesional_id:       { type: "string", enum: buildProfesionalesEnum() },
-        para_quien:           { type: "string", description: "Nombre de la persona para la que es el turno, según la conversación. Si es para quien escribe, su nombre." },
+        para_quien:           { type: "string", description: "Nombre completo de la persona que va a venir: quien escribe o alguien de su grupo familiar." },
         fecha_hora:          { type: "string", description: "Usar el campo 'inicio' exacto del slot devuelto por check_availability (ISO 8601 en hora Argentina). No reformatear ni reconstruir la fecha." },
         reemplaza_event_id:  { type: "string", description: "Solo al reagendar: event_id del turno actual del paciente (de get_patient_appointments). El sistema lo cancela automáticamente cuando el nuevo turno quedó creado." },
         tipo_practica:        { type: "string" },
@@ -273,7 +279,7 @@ const TOOLS = [
   },
   {
     name: "get_patient_appointments",
-    description: "Consulta los turnos futuros del paciente directamente del calendario. Llamar SIEMPRE que el paciente pregunte qué turnos tiene agendados, cuándo es su próximo turno, o quiera ver o cancelar sus citas. NUNCA respondas de memoria — siempre usá esta tool para obtener la información actualizada.",
+    description: "Consulta los turnos futuros del paciente y de su grupo familiar directamente del calendario (el campo 'paciente' dice a nombre de quién está cada uno). Llamar SIEMPRE que el paciente pregunte qué turnos tiene agendados, cuándo es su próximo turno, o quiera ver o cancelar sus citas. NUNCA respondas de memoria — siempre usá esta tool para obtener la información actualizada.",
     input_schema: { type: "object", properties: {} },
   },
   {
@@ -285,6 +291,18 @@ const TOOLS = [
         nombre:      { type: "string" },
         obra_social: { type: "string" },
       },
+    },
+  },
+  {
+    name: "agregar_familiar",
+    description: "Registra en el grupo familiar de quien escribe a otra persona que va a venir al consultorio (hijo, pareja, padre u otra persona a su cargo), o completa su obra social si ya estaba. Llamala apenas tengas el nombre completo (nombre y apellido). Después usá ese nombre en para_quien.",
+    input_schema: {
+      type: "object",
+      properties: {
+        nombre:      { type: "string", description: "Nombre y apellido de la persona que va a venir (no el de quien escribe)" },
+        obra_social: { type: "string", description: "Obra social de esa persona, si la dio" },
+      },
+      required: ["nombre"],
     },
   },
   {

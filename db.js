@@ -306,6 +306,25 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_turno_eventos_created ON turno_eventos(created_at DESC);
   `).catch(e => console.log("[db] migracion turnos:", e.message));
 
+  // Grupo familiar: personas a cargo de un titular (el teléfono que escribe por WhatsApp)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS familiares (
+      id               SERIAL PRIMARY KEY,
+      telefono_titular TEXT NOT NULL REFERENCES patients(telefono) ON DELETE CASCADE ON UPDATE CASCADE,
+      consultorio_id   INTEGER,
+      nombre           TEXT NOT NULL,
+      dni              TEXT,
+      obra_social      TEXT,
+      creado_por       TEXT,
+      created_at       TIMESTAMPTZ DEFAULT NOW(),
+      updated_at       TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_familiares_titular ON familiares(telefono_titular);
+    ALTER TABLE turnos        ADD COLUMN IF NOT EXISTS familiar_id INTEGER REFERENCES familiares(id) ON DELETE SET NULL;
+    ALTER TABLE turnos        ADD COLUMN IF NOT EXISTS recordatorio_wamid TEXT;
+    ALTER TABLE pending_tasks ADD COLUMN IF NOT EXISTS familiar_id INTEGER REFERENCES familiares(id) ON DELETE SET NULL;
+  `).catch(e => console.log("[db] migracion familiares:", e.message));
+
   // Historial de conversaciones del equipo con Mía (coordinaciones)
   await pool.query(`
     CREATE TABLE IF NOT EXISTS admin_mia_log (
@@ -577,7 +596,7 @@ async function searchPatients(q, consultorio_id) {
 //  PENDING TASKS
 // ─────────────────────────────────────────────
 
-async function createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min = 30, duracion_definida = false, created_by, opciones }) {
+async function createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min = 30, duracion_definida = false, created_by, opciones, familiar_id = null }) {
   if (!USE_DB) return null;
   // Cancela cualquier tarea activa previa para este paciente antes de crear la nueva
   await pool.query(
@@ -585,9 +604,9 @@ async function createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, d
     [telefono]
   );
   const { rows } = await pool.query(
-    `INSERT INTO pending_tasks (telefono, motivo, fecha_desde, fecha_hasta, duracion_min, duracion_definida, created_by, opciones)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-    [telefono, motivo || null, fecha_desde || null, fecha_hasta || null, duracion_min, !!duracion_definida, created_by || null, opciones || null]
+    `INSERT INTO pending_tasks (telefono, motivo, fecha_desde, fecha_hasta, duracion_min, duracion_definida, created_by, opciones, familiar_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+    [telefono, motivo || null, fecha_desde || null, fecha_hasta || null, duracion_min, !!duracion_definida, created_by || null, opciones || null, familiar_id || null]
   );
   return rows[0];
 }
@@ -626,13 +645,13 @@ async function getPendingTasksNeedingReview(consultorio_id = 1) {
 // ─── Registro de turnos ───────────────────────────────────────
 // Alta de un turno. Si ya existe (mismo evento de Calendar) no se toca.
 // conEvento=false se usa en la importación inicial, para no llenar las notificaciones del día.
-async function registrarTurno({ consultorio_id, event_id, telefono, nombre, practica, inicio, duracion_min, origen, detalle, conEvento = true }) {
+async function registrarTurno({ consultorio_id, event_id, telefono, nombre, practica, inicio, duracion_min, origen, detalle, conEvento = true, familiar_id = null }) {
   if (!USE_DB || !event_id) return null;
   const { rows } = await pool.query(
-    `INSERT INTO turnos (consultorio_id, event_id, telefono, nombre, practica, inicio, duracion_min, origen)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `INSERT INTO turnos (consultorio_id, event_id, telefono, nombre, practica, inicio, duracion_min, origen, familiar_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      ON CONFLICT (event_id) DO NOTHING RETURNING *`,
-    [consultorio_id || null, event_id, telefono || null, nombre || null, practica || null, inicio || null, duracion_min || null, origen || null]
+    [consultorio_id || null, event_id, telefono || null, nombre || null, practica || null, inicio || null, duracion_min || null, origen || null, familiar_id || null]
   );
   if (rows[0] && conEvento) {
     await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, 'agendado', $2)", [rows[0].id, detalle || null]);
@@ -657,20 +676,22 @@ async function cambiarEstadoTurno(event_id, estado, detalle) {
 async function getTurnosDelDia(consultorio_id, fecha) {
   if (!USE_DB) return [];
   const { rows } = await pool.query(
-    `SELECT * FROM turnos
-     WHERE consultorio_id = $1
-       AND (inicio AT TIME ZONE 'America/Argentina/Buenos_Aires')::date = $2::date
-       AND estado NOT IN ('cancelado', 'reprogramado')
-     ORDER BY inicio`,
+    `SELECT t.*, CASE WHEN t.familiar_id IS NOT NULL THEN p.nombre END AS responsable
+     FROM turnos t LEFT JOIN patients p ON p.telefono = t.telefono
+     WHERE t.consultorio_id = $1
+       AND (t.inicio AT TIME ZONE 'America/Argentina/Buenos_Aires')::date = $2::date
+       AND t.estado NOT IN ('cancelado', 'reprogramado')
+     ORDER BY t.inicio`,
     [consultorio_id, fecha]
   );
   return rows;
 }
 
-async function marcarRecordatorioEnviado(event_id, detalle) {
+async function marcarRecordatorioEnviado(event_id, detalle, wamid = null) {
   if (!USE_DB) return null;
   const { rows } = await pool.query(
-    "UPDATE turnos SET recordatorio_enviado_at = NOW(), updated_at = NOW() WHERE event_id = $1 RETURNING *", [event_id]);
+    "UPDATE turnos SET recordatorio_enviado_at = NOW(), recordatorio_wamid = COALESCE($2, recordatorio_wamid), updated_at = NOW() WHERE event_id = $1 RETURNING *",
+    [event_id, typeof wamid === "string" ? wamid : null]);
   if (rows[0]) await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, 'recordatorio', $2)", [rows[0].id, detalle || null]);
   return rows[0] || null;
 }
@@ -707,14 +728,106 @@ async function tieneTurnoFuturo(telefonos) {
   return rows.length > 0;
 }
 
+// Todos los turnos futuros de estos teléfonos con recordatorio enviado y sin respuesta (el más reciente primero)
+async function getTurnosConRecordatorioPendiente(telefonos) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT * FROM turnos
+     WHERE telefono = ANY($1::text[]) AND recordatorio_enviado_at IS NOT NULL AND respuesta IS NULL
+       AND inicio > NOW() AND estado NOT IN ('cancelado', 'reprogramado', 'aca')
+     ORDER BY recordatorio_enviado_at DESC`,
+    [[].concat(telefonos).map(String)]);
+  return rows;
+}
+
+// ─── Grupo familiar ───────────────────────────────────────────
+async function getFamiliares(telefono_titular) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT f.*,
+            (SELECT COUNT(*)::int FROM turnos t WHERE t.familiar_id = f.id AND t.estado NOT IN ('cancelado', 'reprogramado')) AS turnos
+     FROM familiares f WHERE f.telefono_titular = $1 ORDER BY f.nombre`, [telefono_titular]);
+  return rows;
+}
+
+async function getFamiliar(id) {
+  if (!USE_DB || !id) return null;
+  const { rows } = await pool.query("SELECT * FROM familiares WHERE id = $1", [id]);
+  return rows[0] || null;
+}
+
+async function addFamiliar({ telefono_titular, consultorio_id, nombre, dni, obra_social, creado_por }) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    `INSERT INTO familiares (telefono_titular, consultorio_id, nombre, dni, obra_social, creado_por)
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    [telefono_titular, consultorio_id || null, nombre, dni || null, obra_social || null, creado_por || null]);
+  return rows[0];
+}
+
+// soloVacios: solo completa campos vacíos (lo usa Mía); el panel puede editar todo
+async function updateFamiliar(id, { nombre, dni, obra_social }, { soloVacios = false } = {}) {
+  if (!USE_DB) return null;
+  const sets = ["updated_at = NOW()"], vals = [];
+  const campo = (col, val) => {
+    if (val === undefined) return;
+    vals.push(val === "" ? null : val);
+    sets.push(soloVacios ? `${col} = COALESCE(NULLIF(${col}, ''), $${vals.length})` : `${col} = $${vals.length}`);
+  };
+  if (nombre !== undefined && String(nombre).trim()) campo("nombre", String(nombre).trim());
+  campo("dni", dni === undefined ? undefined : (dni ? String(dni).trim() : null));
+  campo("obra_social", obra_social === undefined ? undefined : (obra_social ? String(obra_social).trim() : null));
+  vals.push(id);
+  const { rows } = await pool.query(`UPDATE familiares SET ${sets.join(", ")} WHERE id = $${vals.length} RETURNING *`, vals);
+  return rows[0] || null;
+}
+
+async function deleteFamiliar(id) {
+  if (!USE_DB) return false;
+  const { rowCount } = await pool.query("DELETE FROM familiares WHERE id = $1", [id]);
+  return rowCount > 0;
+}
+
+// Titulares que tienen al menos una persona a cargo, con su grupo
+async function getGruposFamiliares(consultorio_id) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT p.telefono, p.nombre, p.obra_social,
+            json_agg(json_build_object(
+              'id', f.id, 'nombre', f.nombre, 'dni', f.dni, 'obra_social', f.obra_social,
+              'creado_por', f.creado_por, 'created_at', f.created_at,
+              'turnos', (SELECT COUNT(*)::int FROM turnos t WHERE t.familiar_id = f.id AND t.estado NOT IN ('cancelado', 'reprogramado'))
+            ) ORDER BY f.nombre) AS familiares
+     FROM familiares f JOIN patients p ON p.telefono = f.telefono_titular
+     WHERE COALESCE(p.consultorio_id, 1) = $1
+     GROUP BY p.telefono, p.nombre, p.obra_social
+     ORDER BY p.nombre`, [consultorio_id]);
+  return rows;
+}
+
+// Búsqueda por nombre de personas a cargo (panel y Admin Mía), sin distinguir tildes
+async function searchFamiliares(q, consultorio_id) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT f.id AS familiar_id, f.nombre, f.dni, f.obra_social, f.telefono_titular AS telefono, p.nombre AS titular_nombre
+     FROM familiares f JOIN patients p ON p.telefono = f.telefono_titular
+     WHERE COALESCE(p.consultorio_id, 1) = $1
+       AND translate(lower(f.nombre), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou')
+           LIKE '%' || translate(lower($2), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou') || '%'
+     ORDER BY f.nombre LIMIT 8`, [consultorio_id, q]);
+  return rows;
+}
+
 // Novedades de turnos de un día (fecha AR): altas, cancelaciones, confirmaciones, ACA, ASA, etc.
 async function getNovedadesDelDia(consultorio_id, fecha) {
   if (!USE_DB) return [];
   const { rows } = await pool.query(
     `SELECT te.id, te.tipo, te.detalle, te.created_at,
-            t.event_id, t.nombre, t.telefono, t.practica, t.inicio, t.estado
+            t.event_id, t.nombre, t.telefono, t.practica, t.inicio, t.estado,
+            CASE WHEN t.familiar_id IS NOT NULL THEN p.nombre END AS responsable
      FROM turno_eventos te
      JOIN turnos t ON t.id = te.turno_id
+     LEFT JOIN patients p ON p.telefono = t.telefono
      WHERE t.consultorio_id = $1
        AND (te.created_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date = $2::date
      ORDER BY te.created_at DESC`,
@@ -744,6 +857,7 @@ async function deletePatientCascade(telefono, consultorio_id) {
     await client.query("DELETE FROM messages       WHERE telefono = $1", [telefono]);
     await client.query("DELETE FROM claude_history WHERE telefono = $1", [telefono]);
     await client.query("DELETE FROM pending_tasks  WHERE telefono = $1", [telefono]);
+    await client.query("DELETE FROM familiares     WHERE telefono_titular = $1", [telefono]);
     await client.query("DELETE FROM patients       WHERE telefono = $1", [telefono]);
     await client.query("COMMIT");
     return true;
@@ -820,6 +934,7 @@ async function updatePatientFull(oldTelefono, { nombre, telefono: newTelefono, o
       `, [tel, nombre || null, dni || null, obra_social || null, is_active !== undefined ? is_active : true, oldTelefono]);
       await client.query("UPDATE messages      SET telefono = $1 WHERE telefono = $2", [tel, oldTelefono]);
       await client.query("UPDATE claude_history SET telefono = $1 WHERE telefono = $2", [tel, oldTelefono]);
+      await client.query("UPDATE familiares SET telefono_titular = $1 WHERE telefono_titular = $2", [tel, oldTelefono]);
       await client.query("DELETE FROM patients WHERE telefono = $1", [oldTelefono]);
       await client.query("COMMIT");
       const { rows } = await pool.query("SELECT * FROM patients WHERE telefono = $1", [tel]);
@@ -1204,7 +1319,9 @@ module.exports = {
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos
   registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado,
-  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, tieneTurnoFuturo, getNovedadesDelDia,
+  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getNovedadesDelDia,
+  // grupo familiar
+  getFamiliares, getFamiliar, addFamiliar, updateFamiliar, deleteFamiliar, getGruposFamiliares, searchFamiliares,
   // vcf import + patient update
   bulkImportPatients, updatePatientFull,
   // auth

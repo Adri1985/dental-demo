@@ -56,6 +56,9 @@ async function findPatientByIdentifier(telefono, dni, creds) {
         return match ? match[1].trim() : null;
       };
 
+      // Turno de una persona del grupo familiar: el teléfono es del responsable, no del paciente
+      const responsable = extraer("Responsable");
+      if (responsable) return { nombre: responsable, telefono: extraer("Teléfono"), dni: null, obra_social: null };
       return {
         nombre:      extraer("Paciente"),
         telefono:    extraer("Teléfono"),
@@ -100,9 +103,12 @@ async function getPatientAppointments(telefono, dni, creds) {
     return matchTel;
   });
   console.log(`[getPatientAppointments] encontrados=${encontrados.length}`);
+  const campoDesc = (desc, c) => ((new RegExp(`${c}: (.+)`).exec(desc || "") || [])[1] || "").trim() || null;
   return encontrados.map((ev) => ({
     event_id:  ev.id,
     titulo:    ev.summary,
+    paciente:  campoDesc(ev.description, "Paciente"),
+    responsable: campoDesc(ev.description, "Responsable"),
     inicio:    ev.start.dateTime,
     label: new Date(ev.start.dateTime).toLocaleString("es-AR", {
       weekday: "long",
@@ -331,7 +337,7 @@ async function checkAvailability({ fecha_desde, fecha_hasta, duracion_minutos, e
  * Crea un evento con todos los datos del paciente en la descripción.
  * Esto permite reconstruir el perfil después de un reinicio.
  */
-async function createAppointment({ paciente_nombre, paciente_telefono, paciente_dni, paciente_obra_social, fecha_hora, tipo_practica, duracion_minutos, creds, excluir_event_id }) {
+async function createAppointment({ paciente_nombre, paciente_telefono, paciente_dni, paciente_obra_social, fecha_hora, tipo_practica, duracion_minutos, creds, excluir_event_id, responsable }) {
   const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
   const auth = getAuthClient(sa);
   const calendar = google.calendar({ version: "v3", auth });
@@ -375,9 +381,11 @@ async function createAppointment({ paciente_nombre, paciente_telefono, paciente_
   // ────────────────────────────────────────────────────────────────
 
   // Descripción estructurada — los campos se usan para reconstruir el perfil
+  // Responsable: el titular del teléfono cuando el turno es de una persona de su grupo familiar
   const description = [
     `Paciente: ${paciente_nombre || ""}`,
     `Teléfono: ${paciente_telefono || ""}`,
+    ...(responsable ? [`Responsable: ${responsable}`] : []),
     `DNI: ${paciente_dni || ""}`,
     `Obra social: ${paciente_obra_social || ""}`,
     `Práctica: ${tipo_practica}`,
@@ -456,6 +464,7 @@ async function getAppointmentsByDay(fecha, creds) {
         inicio:       ev.start.dateTime || ev.start.date,
         nombre:       extraer(desc, "Paciente") || ev.summary,
         telefono:     extraer(desc, "Teléfono"),
+        responsable:  extraer(desc, "Responsable"),
         dni:          extraer(desc, "DNI"),
         practica:     extraer(desc, "Práctica") || ev.summary,
         duracion_min,
@@ -509,6 +518,7 @@ async function getRegisteredPatientsInRange(fecha, horaInicio, horaFin, creds) {
         event_id:  ev.id,
         nombre:    extraer(desc, "Paciente") || ev.summary,
         telefono:  extraer(desc, "Teléfono"),
+        responsable: extraer(desc, "Responsable"),
         practica:  extraer(desc, "Práctica") || ev.summary,
         hora:      start.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", timeZone: "America/Argentina/Buenos_Aires" }),
         inicio:    ev.start.dateTime,
@@ -597,6 +607,7 @@ async function listarTurnosDeMia({ creds, dias = 180 }) {
       event_id:     ev.id,
       telefono:     campo(ev.description, "Teléfono"),
       nombre:       campo(ev.description, "Paciente"),
+      responsable:  campo(ev.description, "Responsable") || null,
       practica:     campo(ev.description, "Práctica") || ev.summary,
       inicio:       ev.start.dateTime,
       duracion_min: Math.round((new Date(ev.end.dateTime) - new Date(ev.start.dateTime)) / 60000),

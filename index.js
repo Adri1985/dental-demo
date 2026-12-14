@@ -215,22 +215,38 @@ async function sendWhatsAppTemplate(to, templateName, params, perfil = null, idi
     body: JSON.stringify(body),
   });
   const respText = await resp.text();
-  if (!resp.ok) console.error(`[wa-template] Meta respondió ${resp.status} (template=${templateName}, idioma=${idioma}, params=${JSON.stringify(body.template.components[0].parameters.map(x => x.text))}):`, respText);
-  else console.log(`[wa-template] OK (${resp.status}) template=${templateName} → ${destinatario}`);
-  return resp.ok;
+  if (!resp.ok) {
+    console.error(`[wa-template] Meta respondió ${resp.status} (template=${templateName}, idioma=${idioma}, params=${JSON.stringify(body.template.components[0].parameters.map(x => x.text))}):`, respText);
+    return false;
+  }
+  console.log(`[wa-template] OK (${resp.status}) template=${templateName} → ${destinatario}`);
+  // Devuelve el id del mensaje (sirve para asociar la respuesta a un botón); true si no vino
+  try { return JSON.parse(respText)?.messages?.[0]?.id || true; } catch { return true; }
 }
 
 // ─────────────────────────────────────────────
 //  CONTEXTO DEL PACIENTE PARA CLAUDE
 // ─────────────────────────────────────────────
-function buildPatientContext(patient, { coordinacionDoctor = false } = {}) {
+function buildPatientContext(patient, { coordinacionDoctor = false, familiares = [] } = {}) {
+  return buildPatientContextTitular(patient, { coordinacionDoctor }) + contextoGrupoFamiliar(patient, familiares);
+}
+
+// Personas a cargo del titular: pueden tener turnos con este mismo teléfono
+function contextoGrupoFamiliar(patient, familiares = []) {
+  const titular = patient?.nombre && patient.nombre !== "Paciente" ? patient.nombre : "la persona que escribe";
+  if (!familiares.length) return `\n\n[GRUPO FAMILIAR DE ${titular}]\nTodavía no tiene personas a cargo registradas.`;
+  const lista = familiares.map(f => `- ${f.nombre} | obra social: ${f.obra_social || "pendiente"} | ${f.turnos > 0 ? "ya tuvo turnos (no es paciente nuevo)" : "nunca tuvo turnos (paciente nuevo: avisale que llegue unos minutos antes para completar la ficha)"}`).join("\n");
+  return `\n\n[GRUPO FAMILIAR DE ${titular}] — personas a cargo que pueden tener turnos con este teléfono:\n${lista}`;
+}
+
+function buildPatientContextTitular(patient, { coordinacionDoctor = false } = {}) {
   const { nombre, obra_social, telefono, primer_turno_realizado } = patient;
   // "Paciente" es el nombre provisorio de los números nuevos: no cuenta como nombre cargado
   const tieneNombre = !!nombre && nombre !== "Paciente";
   // En la coordinación iniciada por el doctor el paciente ya está registrado: no se le piden datos
   const completo = coordinacionDoctor || (tieneNombre && obra_social);
   const tieneTurnosPrevios = !!primer_turno_realizado;
-  const pedirNombre = `Su nombre todavía no está cargado: preguntale "¿Cuál es tu nombre completo?" (el de la persona que te escribe) y guardalo con save_patient_data. Nunca preguntes el nombre "de quién va a ir" ni de otra persona.`;
+  const pedirNombre = `Su nombre todavía no está cargado: preguntale "¿Cuál es tu nombre completo?" (el de la persona que te escribe) y guardalo con save_patient_data. Si el turno es para otra persona, primero pedí el nombre de quien escribe; los datos de la otra persona se registran después con agregar_familiar.`;
 
   if (completo) {
     const estado = tieneNombre
@@ -245,15 +261,81 @@ function buildPatientContext(patient, { coordinacionDoctor = false } = {}) {
 // ─────────────────────────────────────────────
 //  EJECUTOR DE TOOLS
 // ─────────────────────────────────────────────
-// ¿El nombre que el modelo indica como destinatario del turno corresponde a quien escribe?
-function esParaQuienEscribe(paraQuien, patient) {
-  if (!patient?.nombre || patient.nombre === "Paciente") return true;
-  const norm = s => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
-  const genericas = new Set(["para", "paciente", "persona", "mismo", "misma", "quien", "escribe", "que", "del", "los", "las"]);
-  const tokens = norm(paraQuien).split(/[^a-zñ]+/).filter(t => t.length >= 3 && !genericas.has(t));
-  if (tokens.length === 0) return true;
-  const delPaciente = new Set(norm(patient.nombre).split(/[^a-zñ]+/).filter(t => t.length >= 3));
-  return tokens.some(t => delPaciente.has(t));
+// ─── Grupo familiar: ¿para quién es el turno? ─────────────────
+const normNombre = s => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+const PALABRAS_GENERICAS = new Set(["para", "paciente", "persona", "personas", "mismo", "misma", "quien", "escribe", "que", "del", "los", "las", "mio", "mia", "turno", "otra", "otro", "alguien", "familiar"]);
+// Relaciones: "mi hijo", "mi mamá"… no son nombres
+const PALABRAS_RELACION = new Set(["hijo", "hija", "hijos", "hijas", "nene", "nena", "nenes", "chico", "chica", "bebe", "mama", "papa", "madre", "padre", "esposo", "esposa", "marido", "mujer", "pareja", "novio", "novia", "abuelo", "abuela", "nieto", "nieta", "hermano", "hermana", "tio", "tia", "sobrino", "sobrina", "primo", "prima", "suegro", "suegra", "cunado", "cunada", "amigo", "amiga", "vecino", "vecina", "senora", "senor"]);
+const tokensNombre = s => normNombre(s).split(/[^a-zñ]+/).filter(t => t.length >= 3 && !PALABRAS_GENERICAS.has(t) && !PALABRAS_RELACION.has(t));
+// Cuántas palabras del nombre buscado coinciden (+0,5 si coincide el primer nombre)
+function puntajeNombre(tokens, nombre) {
+  const del = tokensNombre(nombre);
+  if (!del.length) return 0;
+  const coinciden = tokens.filter(t => del.includes(t)).length;
+  return coinciden ? coinciden + (tokens.includes(del[0]) ? 0.5 : 0) : 0;
+}
+
+// Devuelve { titular } | { familiar } | { pedirNombre } | { ambiguo: [nombres] } | { desconocido }
+function resolverDestinatario(paraQuien, patient, familiares = []) {
+  const titularConNombre = !!patient?.nombre && patient.nombre !== "Paciente";
+  const tokens = tokensNombre(paraQuien);
+  if (!tokens.length) {
+    const nombra = normNombre(paraQuien).split(/[^a-zñ]+/).some(t => PALABRAS_RELACION.has(t));
+    return nombra ? { pedirNombre: true } : { titular: true };
+  }
+  const candidatos = [
+    ...(titularConNombre ? [{ titular: true, nombre: patient.nombre, puntaje: puntajeNombre(tokens, patient.nombre) }] : []),
+    ...familiares.map(f => ({ familiar: f, nombre: f.nombre, puntaje: puntajeNombre(tokens, f.nombre) })),
+  ].filter(c => c.puntaje > 0).sort((a, b) => b.puntaje - a.puntaje);
+  // Sin coincidencias: si quien escribe todavía no dio su nombre, puede ser el suyo
+  if (!candidatos.length) return titularConNombre ? { desconocido: true } : { titular: true };
+  const empatados = candidatos.filter(c => c.puntaje === candidatos[0].puntaje);
+  if (empatados.length > 1) return { ambiguo: empatados.map(c => c.nombre) };
+  return candidatos[0];
+}
+
+// Mismo nombre (ignorando tildes, mayúsculas y orden), o uno contenido en el otro ("Elena Gómez" ⊂ "Elena Gómez Ruiz")
+function mismaPersona(a, b) {
+  const ta = tokensNombre(a), tb = tokensNombre(b);
+  if (!ta.length || !tb.length) return false;
+  const [menor, mayor] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+  return menor.length >= 2 && menor.every(t => mayor.includes(t));
+}
+
+const MAX_FAMILIARES = 12;
+
+// ¿El último paso de reserva en el historial fue ofrecer horarios (check_availability) sin agendar después?
+function ofrecioHorariosSinAgendar(hist = []) {
+  for (let i = hist.length - 1; i >= Math.max(0, hist.length - 12); i--) {
+    const m = hist[i];
+    if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+    const tools = m.content.filter(b => b.type === "tool_use").map(b => b.name);
+    if (tools.includes("create_appointment")) return false;
+    if (tools.includes("check_availability")) return true;
+  }
+  return false;
+}
+
+// ¿El texto nombra (por su primer nombre) a alguien del grupo familiar que no tiene ningún turno futuro?
+// (El titular no cuenta: Mía lo saluda por su nombre todo el tiempo.)
+async function nombraPersonaSinTurno(texto, telefono) {
+  const palabras = new Set(normNombre(texto).split(/[^a-zñ]+/));
+  const [familiares, turnos] = await Promise.all([
+    db.getFamiliares(telefono),
+    db.pool ? db.pool.query(
+      `SELECT familiar_id FROM turnos WHERE telefono = ANY($1::text[]) AND inicio > NOW()
+         AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa')`, [variantesTelefono(telefono)]).then(r => r.rows) : [],
+  ]);
+  const conTurno = new Set(turnos.map(t => t.familiar_id).filter(Boolean));
+  return familiares.some(f => !conTurno.has(f.id) && palabras.has(tokensNombre(f.nombre)[0]));
+}
+
+// Aviso por WhatsApp a todos los miembros del equipo con teléfono cargado
+async function avisarEquipo(consultorio_id, texto, perfil) {
+  const equipo = await db.getUsersByConsultorio(consultorio_id).catch(() => []);
+  for (const m of equipo) {
+    if (m.telefono) await sendWhatsAppMessage(m.telefono, texto, perfil).catch(e => console.error(`[aviso-equipo] error con ${m.telefono}:`, e.message));
+  }
 }
 
 // Instante del turno: si la fecha no trae zona horaria, es hora Argentina
@@ -270,10 +352,30 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
   const creds = credsCalendar(perfil);
   console.log(`[tool] ${name}`, JSON.stringify(input, null, 2));
   const patient = await db.getPatient(telefono);
-  // En la coordinación del doctor el paciente ya fue elegido por el consultorio: no aplica el control de terceros
-  if (!opts.coordinacionDoctor && (name === "check_availability" || name === "create_appointment") && !esParaQuienEscribe(input.para_quien, patient)) {
-    console.warn(`[agent] ${name} bloqueado — ${telefono} (${patient?.nombre}) pidió turno para "${input.para_quien}"`);
-    return { error: `No se puede buscar ni agendar turnos para ${input.para_quien}: solo para ${patient.nombre}, la persona que escribe. No ofrezcas horarios. Decile amablemente que esa persona tiene que escribir desde su propio WhatsApp o comunicarse con el consultorio.` };
+  // ¿Para quién es el turno? El titular (quien escribe) o alguien de su grupo familiar.
+  // En la coordinación del doctor la persona ya la eligió el consultorio.
+  let familiarDestino = null;
+  if (name === "check_availability" || name === "create_appointment") {
+    if (opts.coordinacionDoctor) {
+      familiarDestino = opts.familiarCoordinacion || null;
+    } else {
+      const familiares = await db.getFamiliares(telefono).catch(() => []);
+      const dest = resolverDestinatario(input.para_quien, patient, familiares);
+      const titularNombre = patient?.nombre && patient.nombre !== "Paciente" ? patient.nombre : "la persona que escribe";
+      if (dest.pedirNombre) {
+        console.log(`[agent] ${name} en pausa — ${telefono}: falta el nombre de la persona ("${input.para_quien}")`);
+        return { error: `Todavía no sé quién es "${input.para_quien}". Preguntale a quien escribe el nombre completo de la persona que va a venir. Si no está en su grupo familiar, pedile sus datos igual que a un paciente nuevo según el flujo y registrala con agregar_familiar antes de buscar o agendar.` };
+      }
+      if (dest.ambiguo) {
+        console.log(`[agent] ${name} en pausa — ${telefono}: "${input.para_quien}" es ambiguo (${dest.ambiguo.join(", ")})`);
+        return { error: `"${input.para_quien}" puede ser ${dest.ambiguo.join(" o ")}. Preguntale para quién es el turno y usá su nombre completo en para_quien.` };
+      }
+      if (dest.desconocido) {
+        console.log(`[agent] ${name} en pausa — ${telefono}: "${input.para_quien}" no está en el grupo familiar de ${titularNombre}`);
+        return { error: `${input.para_quien} no es ${titularNombre} ni está en su grupo familiar. Si el turno es para otra persona, pedí sus datos igual que a un paciente nuevo según el flujo (nombre completo y, si el flujo la pide, obra social), de a uno, y registrala con agregar_familiar. Después buscá y agendá con su nombre en para_quien. No ofrezcas horarios todavía.` };
+      }
+      familiarDestino = dest.familiar || null;
+    }
   }
   // En una coordinación del doctor se usa la duración con la que se buscaron las opciones enviadas
   if (opts.duracionCoordinacion && (name === "check_availability" || name === "create_appointment")) {
@@ -354,12 +456,20 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
         console.warn(`[agent] create_appointment fuera de horario — ${telefono}: ${input.fecha_hora} (${fueraDeHorario})`);
         return { error: `${fueraDeHorario} No agendes este horario: buscá con check_availability y ofrecé solo los horarios que devuelve, usando su campo "label".` };
       }
-      // Reprogramación: solo se puede reemplazar un turno propio del paciente
+      // A nombre de quién queda: el titular o la persona de su grupo familiar
+      const nombreTurno = familiarDestino ? familiarDestino.nombre : (patient?.nombre || "Paciente");
+      const titularNombre = patient?.nombre && patient.nombre !== "Paciente" ? patient.nombre : null;
+      // Reprogramación: solo se puede reemplazar un turno propio del paciente (o de su grupo familiar)
       let turnoAReemplazar = null;
       if (input.reemplaza_event_id) {
         const propios = await getPatientAppointments(telefono, null, creds);
         turnoAReemplazar = propios.find(t => t.event_id === input.reemplaza_event_id) || null;
         if (!turnoAReemplazar) return { error: "El turno indicado en reemplaza_event_id no es de este paciente. Usá get_patient_appointments para obtener el event_id correcto." };
+        // El turno nuevo tiene que ser para la misma persona que el que se reemplaza
+        const registrado = await db.getTurnoByEvent(turnoAReemplazar.event_id).catch(() => null);
+        if (registrado && (registrado.familiar_id || null) !== (familiarDestino?.id || null)) {
+          return { error: `Ese turno es de ${registrado.nombre || "otra persona"} y el nuevo sería para ${nombreTurno}. Usá en para_quien el nombre de la persona del turno que se mueve.` };
+        }
       }
       const resultado = await createAppointment({
         fecha_hora:           input.fecha_hora,
@@ -368,13 +478,14 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
         profesional_id:       input.profesional_id,
         creds,
         excluir_event_id:     turnoAReemplazar?.event_id,
-        paciente_nombre:      patient?.nombre || "Paciente",
+        paciente_nombre:      nombreTurno,
         paciente_telefono:    telefono,
-        paciente_dni:         patient.dni,
-        paciente_obra_social: patient.obra_social,
+        paciente_dni:         familiarDestino ? familiarDestino.dni : patient.dni,
+        paciente_obra_social: familiarDestino ? familiarDestino.obra_social : patient.obra_social,
+        responsable:          familiarDestino ? (titularNombre || "titular del teléfono") : undefined,
       });
       // Marcar que el paciente ya realizó al menos un turno (desactiva descuento de primera consulta)
-      if (resultado?.event_id && !patient?.primer_turno_realizado) {
+      if (resultado?.event_id && !familiarDestino && !patient?.primer_turno_realizado) {
         db.setPatientPrimerTurno(telefono).catch(e => console.error("[primer_turno] error:", e.message));
       }
       if (resultado?.event_id) {
@@ -384,10 +495,10 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
           await db.updatePendingTaskStatus(task.id, "completed").catch(e => console.error("[pending_task] error cerrando:", e.message));
           console.log(`[agent] pending_task ${task.id} → completed (turno ${resultado.event_id})`);
         }
-        const aNombre = patient?.nombre || "el paciente";
+        const aNombre = familiarDestino ? familiarDestino.nombre : (patient?.nombre || "el paciente");
         await db.registrarTurno({
-          consultorio_id, event_id: resultado.event_id, telefono,
-          nombre: patient?.nombre, practica: input.tipo_practica,
+          consultorio_id, event_id: resultado.event_id, telefono, familiar_id: familiarDestino?.id || null,
+          nombre: nombreTurno, practica: input.tipo_practica,
           inicio: inicioTurno(input.fecha_hora), duracion_min: parseInt(input.duracion_minutos) || 30,
           origen: opts.coordinacionDoctor ? "coordinacion" : "paciente",
           detalle: turnoAReemplazar ? `reprogramado desde ${turnoAReemplazar.label}` : (opts.coordinacionDoctor ? "por coordinación del doctor" : "pedido por el paciente"),
@@ -405,7 +516,10 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
             reemplazo = { aviso: `El turno nuevo quedó agendado, pero no se pudo cancelar el anterior (${turnoAReemplazar.label}). Avisale al paciente que el consultorio lo va a revisar.` };
           }
         }
-        return { ...resultado, ...reemplazo, a_nombre_de: aNombre, nota: `El turno quedó a nombre de ${aNombre}, la persona que te escribe. Confirmáselo a ella, no a otra persona.` };
+        const nota = familiarDestino
+          ? `El turno quedó a nombre de ${aNombre}, del grupo familiar de ${titularNombre || "quien escribe"}. Confirmale a quien te escribe que el turno es para ${aNombre}.`
+          : `El turno quedó a nombre de ${aNombre}, la persona que te escribe. Confirmáselo a ella, no a otra persona.`;
+        return { ...resultado, ...reemplazo, a_nombre_de: aNombre, nota };
       }
       if (resultado?.ok === false) {
         const guia = resultado.conflicto_propio
@@ -436,7 +550,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       const res = await cancelAppointment({ event_id: input.event_id, creds });
       turnosMostrados.delete(telefono);
       await db.cambiarEstadoTurno(input.event_id, "cancelado", "cancelado por el paciente por WhatsApp").catch(() => {});
-      return { ...res, turno_cancelado: turno.label, nota: `Confirmale al paciente que se canceló el turno del ${turno.label}.` };
+      return { ...res, turno_cancelado: turno.label, paciente: turno.paciente || null, nota: `Confirmale al paciente que se canceló el turno${turno.responsable && turno.paciente ? ` de ${turno.paciente}` : ""} del ${turno.label}.` };
     }
     case "get_patient_appointments": {
       const turnos = await getPatientAppointments(telefono, null, creds);
@@ -449,6 +563,33 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       });
       console.log(`[paciente actualizado]`, updated);
       return { ok: true, guardado: updated };
+    }
+    case "agregar_familiar": {
+      if (!patient?.nombre || patient.nombre === "Paciente") {
+        return { error: "Primero preguntale a la persona que escribe su propio nombre completo y guardalo con save_patient_data. Después registrá a la persona de su grupo familiar." };
+      }
+      const nombre = String(input.nombre || "").trim().replace(/\s+/g, " ");
+      if (tokensNombre(nombre).length < 2) return { error: "Necesito el nombre y el apellido de la persona que va a venir. Pedíselo." };
+      if (mismaPersona(nombre, patient.nombre)) {
+        return { error: `${nombre} es la persona que te escribe (${patient.nombre}): no hace falta registrarla. Para sus turnos usá su nombre en para_quien.` };
+      }
+      const familiares = await db.getFamiliares(telefono);
+      const existente = familiares.find(f => mismaPersona(f.nombre, nombre));
+      if (existente) {
+        const act = input.obra_social ? await db.updateFamiliar(existente.id, { obra_social: input.obra_social }, { soloVacios: true }) : existente;
+        console.log(`[familiar] ${telefono}: ${existente.nombre} ya estaba en el grupo${input.obra_social ? " (obra social completada si faltaba)" : ""}`);
+        return { ok: true, ya_estaba_registrado: true, nombre: existente.nombre, obra_social: act?.obra_social || null, nota: `${existente.nombre} ya está en el grupo familiar. Usá "${existente.nombre}" en para_quien.` };
+      }
+      if (familiares.length >= MAX_FAMILIARES) {
+        return { error: `El grupo familiar ya tiene ${familiares.length} personas. Decile que para agregar a alguien más se comunique con el consultorio.` };
+      }
+      const nuevo = await db.addFamiliar({
+        telefono_titular: telefono, consultorio_id: patient.consultorio_id || consultorio_id,
+        nombre, obra_social: input.obra_social || null, creado_por: "Mía (WhatsApp)",
+      });
+      console.log(`[familiar] ${telefono} (${patient.nombre}) agregó a ${nombre} a su grupo familiar`);
+      await avisarEquipo(consultorio_id, `👪 ${patient.nombre} (${telefono}) agregó a ${nombre}${input.obra_social ? ` (${input.obra_social})` : ""} a su grupo familiar por WhatsApp.`, perfil);
+      return { ok: true, registrado: nuevo?.nombre || nombre, obra_social: nuevo?.obra_social || null, nota: `Listo, ${nombre} quedó en el grupo familiar. Usá "${nombre}" en para_quien para buscar y agendar.` };
     }
     case "flag_critical_issue": {
       console.error("🚨 URGENCIA DENTAL 🚨", input.paciente_nombre || patient?.nombre, telefono, input.descripcion);
@@ -518,6 +659,8 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
     claudeHistory = [];
   }
 
+  // ¿Quedaron horarios ofrecidos sin agendar? (se usa para no aceptar confirmaciones sin create_appointment)
+  const horariosOfrecidosSinAgendar = ofrecioHorariosSinAgendar(claudeHistory);
   claudeHistory.push({ role: "user", content: userMessage });
 
   // Leer config y prácticas (solo las marcadas para_agente=true) de DB
@@ -548,6 +691,13 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
 
   // Verificar si hay una coordinación pendiente iniciada por el doctor
   const pendingTask = await db.getPendingTask(telefono).catch(() => null);
+  // Coordinación del doctor para una persona del grupo familiar del titular
+  const familiarCoordinacion = pendingTask?.familiar_id ? await db.getFamiliar(pendingTask.familiar_id).catch(() => null) : null;
+  // Se relee en cada llamada: el agente puede haber guardado datos o agregado a alguien al grupo
+  const contextoPaciente = async () => buildPatientContext(await db.getPatient(telefono).catch(() => null) || patient, {
+    coordinacionDoctor: !!pendingTask,
+    familiares: await db.getFamiliares(telefono).catch(() => []),
+  });
   const pendingCtx = (() => {
     if (!pendingTask) return "";
     const motivo = pendingTask.motivo || "práctica pendiente";
@@ -570,7 +720,10 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
       ? `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones, repetíselas exactamente como las ves arriba. Solo son válidas esas opciones — no ofrezcas ni busques otras. Si el paciente no puede en ninguna, usá notificar_doctor_rechazo y decile: "Perfecto, dejame consultarle al doctor si podemos hacerlo en otra fecha. ¡Gracias por avisarme!"`
       : `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones iniciales, repetíselas exactamente como las ves arriba. Si el paciente pide otra fecha u horario diferente, buscá con check_availability y ofrece nuevas opciones (igual que en el flujo normal). Si el paciente confirma una fecha, agendá el turno normalmente. Si después de ofrecerle alternativas igual no puede en ninguna, usá notificar_doctor_rechazo. Nunca le digas que vas a avisar al doctor sin llamar a esa herramienta en el mismo mensaje.`;
 
-    return `\n\nCOORDINACIÓN PENDIENTE (iniciada por el doctor): El doctor pidió coordinar un turno para "${motivo}"${rangoDesc}. Ya le enviaste las opciones de fechas al paciente. NO uses get_patient_appointments — esta es una coordinación nueva, no una consulta de turnos existentes.
+    const paraFamiliar = familiarCoordinacion
+      ? `\nEL TURNO ES PARA ${familiarCoordinacion.nombre}, del grupo familiar de quien te escribe (no para el titular). Usá "${familiarCoordinacion.nombre}" en para_quien y al confirmar decí que el turno es para ${familiarCoordinacion.nombre}.`
+      : "";
+    return `\n\nCOORDINACIÓN PENDIENTE (iniciada por el doctor): El doctor pidió coordinar un turno para "${motivo}"${rangoDesc}.${paraFamiliar} Ya le enviaste las opciones de fechas al paciente. NO uses get_patient_appointments — esta es una coordinación nueva, no una consulta de turnos existentes.
 El paciente ya está registrado por el consultorio: NO le pidas datos (ni obra social ni ningún otro), aunque el flujo para pacientes nuevos diga lo contrario. La única excepción es el nombre, si en [DATOS DEL PACIENTE] figura como pendiente. Cuando elija una fecha, agendá directamente.${opcionesEnviadas}
 ${instrRango}
 ${importanteCtx}`;
@@ -580,12 +733,12 @@ ${importanteCtx}`;
   console.log(`[agent] modelo: ${claudeModel}${pendingTask ? " | pending_task: " + pendingTask.id : ""}`);
   let response = await anthropic.messages.create({
     model: claudeModel, max_tokens: 1024,
-    system: getSystemPrompt(cfg, practicas, coberturas, buildPatientContext(patient, { coordinacionDoctor: !!pendingTask }), nombreConsultorio) + pendingCtx,
+    system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
     tools: TOOLS, tool_choice, messages: claudeHistory,
   });
 
   // Qué pasó realmente en este mensaje: se usa para no confirmar turnos que no existen
-  let intentosAgendar = 0, turnosCreados = 0, consultoTurnos = false;
+  let intentosAgendar = 0, turnosCreados = 0, consultoTurnos = false, buscoDisponibilidad = false, registroFamiliar = false;
 
   console.log(`[agent] stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
 
@@ -623,6 +776,7 @@ ${importanteCtx}`;
         const resultado = await executeTool(block.name, block.input, telefono, cfg, perfil, consultorio_id, {
           expandir: !(pendingTask?.fecha_desde && pendingTask?.fecha_hasta),
           coordinacionDoctor: !!pendingTask,
+          familiarCoordinacion,
           // Solo coordinaciones nuevas: en las viejas la duración quedó fija en 30 y no es confiable
           duracionCoordinacion: pendingTask?.duracion_definida ? parseInt(pendingTask.duracion_min) || null : null,
         });
@@ -631,6 +785,8 @@ ${importanteCtx}`;
           if (resultado?.event_id) turnosCreados++;
         }
         if (block.name === "get_patient_appointments") consultoTurnos = true;
+        if (block.name === "check_availability") buscoDisponibilidad = true;
+        if (block.name === "agregar_familiar") registroFamiliar = true;
         return { type: "tool_result", tool_use_id: block.id, content: JSON.stringify(resultado) };
       })
     );
@@ -640,7 +796,7 @@ ${importanteCtx}`;
       model: claudeModel, max_tokens: 1024,
       // Se relee el paciente: si el agente acaba de guardar datos con
       // save_patient_data, el perfil ya refleja el estado nuevo.
-      system: getSystemPrompt(cfg, practicas, coberturas, buildPatientContext(await db.getPatient(telefono) || patient, { coordinacionDoctor: !!pendingTask }), nombreConsultorio) + pendingCtx,
+      system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
       tools: TOOLS, messages: claudeHistory,
     });
     console.log(`[agent] (loop) stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
@@ -655,7 +811,7 @@ ${importanteCtx}`;
     try {
       const retry = await anthropic.messages.create({
         model: claudeModel, max_tokens: 512,
-        system: getSystemPrompt(cfg, practicas, coberturas, buildPatientContext(await db.getPatient(telefono) || patient, { coordinacionDoctor: !!pendingTask }), nombreConsultorio) + pendingCtx,
+        system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
         tools: TOOLS, tool_choice: { type: "none" },
         messages: [...claudeHistory, { role: "assistant", content: response.content }, { role: "user", content: "[sistema] Respondele al paciente con un mensaje breve según lo que pasó." }],
       });
@@ -672,7 +828,11 @@ ${importanteCtx}`;
   if (afirmaTurno && turnoExistente === null) {
     turnoExistente = await db.tieneTurnoFuturo([...new Set(variantesTelefono(telefono))]).catch(() => false);
   }
-  turnoFalso = afirmaTurno && (intentosAgendar > 0 || (!!pendingTask && !consultoTurnos) || (!consultoTurnos && !turnoExistente));
+  // Está reservando (no hablando de un turno que ya existe) si en este mensaje buscó horarios o registró a alguien,
+  // si quedaron horarios ofrecidos sin agendar, o si confirma a alguien del grupo que no tiene ningún turno futuro.
+  const enReserva = afirmaTurno && (buscoDisponibilidad || registroFamiliar || horariosOfrecidosSinAgendar ||
+    await nombraPersonaSinTurno(finalText, telefono).catch(() => false));
+  turnoFalso = afirmaTurno && (intentosAgendar > 0 || (!!pendingTask && !consultoTurnos) || (enReserva && !consultoTurnos) || (!consultoTurnos && !turnoExistente));
 
   // Primera vez: antes de responderle al paciente, se le pide al modelo que agende de verdad
   if (turnoFalso && ronda === 0) {
@@ -682,7 +842,7 @@ ${importanteCtx}`;
     claudeHistory.push({ role: "user", content: "[sistema, el paciente no ve este mensaje] Le dijiste al paciente que el turno está confirmado, pero todavía no está agendado en el sistema. Si el paciente ya eligió y confirmó un horario, llamá ahora a create_appointment con ese horario. Si no está claro qué horario eligió, preguntáselo. Nunca confirmes un turno que create_appointment no haya creado." });
     response = await anthropic.messages.create({
       model: claudeModel, max_tokens: 1024,
-      system: getSystemPrompt(cfg, practicas, coberturas, buildPatientContext(await db.getPatient(telefono) || patient, { coordinacionDoctor: !!pendingTask }), nombreConsultorio) + pendingCtx,
+      system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
       tools: TOOLS, messages: claudeHistory,
     });
     console.log(`[agent] (reintento) stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
@@ -873,19 +1033,40 @@ async function resolverTelefonoPaciente(from) {
 
 // Si el paciente tiene un recordatorio sin responder y contesta SI o NO (botón o texto exacto),
 // registra la respuesta. Devuelve true si el mensaje quedó atendido (no pasa a Mía).
-async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, patient, perfil, consultorio_id }) {
+async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, contextId, patient, perfil, consultorio_id }) {
   const norm = String(texto).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
   const respuesta = /^(si|si confirmo|confirmo)$/.test(norm) ? "SI" : /^no$/.test(norm) ? "NO" : null;
   if (!respuesta) return false;
-  const turno = await db.getTurnoConRecordatorioPendiente([...new Set([...variantesTelefono(telefono), ...variantesTelefono(from)])]);
-  if (!turno) return false;
+  const pendientes = await db.getTurnosConRecordatorioPendiente([...new Set([...variantesTelefono(telefono), ...variantesTelefono(from)])]);
+  if (!pendientes.length) return false;
+  const origen = esBoton ? "botón" : "texto";
+  // "el turno de Elena Gómez de MAÑANA 15/12 a las 09:30 hs" / "su turno de MAÑANA 15/12 a las 09:30 hs"
+  const describir = t => `${t.familiar_id && t.nombre ? `el turno de ${t.nombre}` : "su turno"} de ${cuandoTurno(t.inicio)} a las ${horaTurno(t.inicio)}`;
+
+  // El botón trae el id del recordatorio al que responde; si no, y hay uno solo pendiente, es ese
+  let turno = (contextId && pendientes.find(t => t.recordatorio_wamid === contextId)) || (pendientes.length === 1 ? pendientes[0] : null);
+  if (!turno) {
+    // Varios recordatorios pendientes en este teléfono (grupo familiar) y no se sabe a cuál responde
+    if (respuesta === "SI") {
+      for (const t of pendientes) await db.registrarRespuestaTurno(t.event_id, "SI", "confirmado", `confirmó por ${origen} (respuesta para todos los recordatorios pendientes)`);
+      const reply = `¡Gracias! Quedaron confirmados: ${pendientes.map(describir).join("; ")}. Los esperamos.`;
+      console.log(`[recordatorio] ${telefono} confirmó ${pendientes.length} turnos con un solo SI`);
+      await agregarAlHistorialMia(telefono, texto, reply);
+      if (patient?.modo === "humano") return true;
+      await db.addMessage(telefono, "assistant", reply, new Date().toISOString());
+      await sendWhatsAppMessage(telefono, reply, perfil);
+      return true;
+    }
+    // Un NO ambiguo no cancela nada: lo atiende Mía, que pregunta cuál
+    console.log(`[recordatorio] ${telefono} respondió NO con ${pendientes.length} recordatorios pendientes — lo atiende Mía`);
+    return false;
+  }
 
   const cuando = `${cuandoTurno(turno.inicio)} a las ${horaTurno(turno.inicio)}`;
-  const origen = esBoton ? "botón" : "texto";
   let reply;
   if (respuesta === "SI") {
     await db.registrarRespuestaTurno(turno.event_id, "SI", "confirmado", `confirmó por ${origen}`);
-    reply = `¡Gracias! Su turno de ${cuando} quedó confirmado. Lo esperamos.`;
+    reply = `¡Gracias! ${describir(turno).replace(/^./, c => c.toUpperCase())} quedó confirmado. Lo esperamos.`;
     console.log(`[recordatorio] ${telefono} confirmó el turno ${turno.event_id}`);
   } else {
     // ACA: el evento queda en Calendar como "ACA — Nombre", gris y como Disponible (libera el horario)
@@ -893,14 +1074,12 @@ async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, p
     try { await marcarACA({ event_id: turno.event_id, creds: credsCalendar(perfil) }); }
     catch (e) { calendarOk = false; console.error(`[recordatorio] no se pudo marcar ACA en Calendar (${turno.event_id}):`, e.message); }
     await db.registrarRespuestaTurno(turno.event_id, "NO", "aca", `canceló por ${origen}${calendarOk ? "" : " (no se pudo actualizar Calendar)"}`);
-    reply = `Gracias por avisar. Su turno de ${cuando} quedó cancelado. Si quiere coordinar uno nuevo, escríbanos por acá.`;
+    reply = `Gracias por avisar. ${describir(turno).replace(/^./, c => c.toUpperCase())} quedó cancelado. Si quiere coordinar uno nuevo, escríbanos por acá.`;
     console.log(`[recordatorio] ${telefono} canceló el turno ${turno.event_id} (ACA)`);
-    const nombre = (patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : (turno.nombre || telefono);
-    const aviso = `❌ ${nombre} avisó que NO asiste a su turno de ${cuando}${turno.practica ? ` (${turno.practica})` : ""}. Quedó como ACA y el horario se liberó${calendarOk ? "" : " — ⚠ no se pudo actualizar Calendar, revisalo a mano"}.`;
-    const equipo = await db.getUsersByConsultorio(consultorio_id).catch(() => []);
-    for (const m of equipo) {
-      if (m.telefono) await sendWhatsAppMessage(m.telefono, aviso, perfil).catch(e => console.error(`[recordatorio] error avisando a ${m.telefono}:`, e.message));
-    }
+    const titular = (patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : telefono;
+    const quien = turno.familiar_id && turno.nombre ? `${titular} avisó que ${turno.nombre} NO asiste a su turno` : `${(patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : (turno.nombre || telefono)} avisó que NO asiste a su turno`;
+    const aviso = `❌ ${quien} de ${cuando}${turno.practica ? ` (${turno.practica})` : ""}. Quedó como ACA y el horario se liberó${calendarOk ? "" : " — ⚠ no se pudo actualizar Calendar, revisalo a mano"}.`;
+    await avisarEquipo(consultorio_id, aviso, perfil);
   }
   await agregarAlHistorialMia(telefono, texto, reply);
   if (patient?.modo === "humano") { console.log(`[recordatorio] conversación pausada: se registró la respuesta sin contestar`); return true; }
@@ -970,7 +1149,7 @@ app.post("/webhook", async (req, res) => {
 
     // Respuesta SI / NO a un recordatorio de turno
     try {
-      if (await procesarRespuestaRecordatorio({ telefono, from: message.from, texto, esBoton, patient, perfil, consultorio_id })) return;
+      if (await procesarRespuestaRecordatorio({ telefono, from: message.from, texto, esBoton, contextId: message.context?.id, patient, perfil, consultorio_id })) return;
     } catch (e) { console.error("[recordatorio] error procesando respuesta:", e.message); }
 
     if (patient.modo === "humano") { console.log(`[whatsapp] conversación pausada para ${telefono}`); return; }
@@ -1051,7 +1230,8 @@ app.get("/patients/list", authMiddleware, async (req, res) => {
   const offset = (parseInt(page) - 1) * parseInt(limit);
   const [{ rows }, { rows: cnt }] = await Promise.all([
     db.pool.query(
-      `SELECT p.*, COUNT(m.id)::int AS total_mensajes
+      `SELECT p.*, COUNT(m.id)::int AS total_mensajes,
+              (SELECT COUNT(*)::int FROM familiares f WHERE f.telefono_titular = p.telefono) AS familiares
        FROM patients p LEFT JOIN messages m ON m.telefono = p.telefono
        WHERE ${where} GROUP BY p.telefono ORDER BY p.is_active ASC, p.nombre ASC
        LIMIT $${i} OFFSET $${i+1}`,
@@ -1065,7 +1245,76 @@ app.get("/patients/list", authMiddleware, async (req, res) => {
 app.get("/patients/search", authMiddleware, async (req, res) => {
   const q = (req.query.q || "").trim();
   if (q.length < 2) return res.json([]);
-  res.json(await db.searchPatients(q, consultorioDe(req)));
+  const pacientes = await db.searchPatients(q, consultorioDe(req));
+  if (req.query.incluir_familiares !== "1") return res.json(pacientes);
+  const familiares = await db.searchFamiliares(q, consultorioDe(req)).catch(() => []);
+  res.json([...pacientes, ...familiares.map(f => ({ ...f, tipo: "familiar" }))]);
+});
+
+// ─── Grupo familiar (panel) ─────────────────────────────────
+async function titularDelConsultorio(telefono, consultorio_id) {
+  const p = await db.getPatient(telefono);
+  return p && String(p.consultorio_id || DEFAULT_CONSULTORIO_ID) === String(consultorio_id) ? p : null;
+}
+async function familiarDelConsultorio(id, consultorio_id) {
+  const f = await db.getFamiliar(parseInt(id));
+  return f && (await titularDelConsultorio(f.telefono_titular, consultorio_id)) ? f : null;
+}
+
+app.get("/admin/grupos-familiares", authMiddleware, async (req, res) => {
+  try { res.json(await db.getGruposFamiliares(consultorioDe(req))); }
+  catch (err) { console.error("[GET /admin/grupos-familiares]", err.message); res.status(500).json({ error: err.message }); }
+});
+
+app.get("/patients/:telefono/familiares", authMiddleware, async (req, res) => {
+  try {
+    if (!(await titularDelConsultorio(req.params.telefono, consultorioDe(req)))) return res.status(404).json({ error: "Paciente no encontrado" });
+    res.json(await db.getFamiliares(req.params.telefono));
+  } catch (err) { console.error("[GET familiares]", err.message); res.status(500).json({ error: err.message }); }
+});
+
+app.post("/patients/:telefono/familiares", authMiddleware, async (req, res) => {
+  try {
+    const consultorio_id = consultorioDe(req);
+    const titular = await titularDelConsultorio(req.params.telefono, consultorio_id);
+    if (!titular) return res.status(404).json({ ok: false, error: "Titular no encontrado" });
+    const nombre = String(req.body.nombre || "").trim().replace(/\s+/g, " ");
+    if (!nombre) return res.status(400).json({ ok: false, error: "El nombre es requerido" });
+    const existentes = await db.getFamiliares(titular.telefono);
+    const repetido = existentes.find(f => mismaPersona(f.nombre, nombre));
+    if (repetido) return res.status(409).json({ ok: false, error: `${repetido.nombre} ya está en el grupo familiar` });
+    const sender = await db.getUserByEmail(req.user.email).catch(() => null);
+    const familiar = await db.addFamiliar({
+      telefono_titular: titular.telefono, consultorio_id, nombre,
+      dni: req.body.dni, obra_social: req.body.obra_social, creado_por: sender?.nombre || req.user.email,
+    });
+    console.log(`[familiar] ${req.user.email} agregó a ${nombre} al grupo de ${titular.nombre} (${titular.telefono})`);
+    res.json({ ok: true, familiar });
+  } catch (err) { console.error("[POST familiares]", err.message); res.status(500).json({ ok: false, error: err.message }); }
+});
+
+app.put("/familiares/:id", authMiddleware, async (req, res) => {
+  try {
+    const f = await familiarDelConsultorio(req.params.id, consultorioDe(req));
+    if (!f) return res.status(404).json({ ok: false, error: "Persona no encontrada" });
+    const { nombre, dni, obra_social } = req.body;
+    if (nombre !== undefined && !String(nombre).trim()) return res.status(400).json({ ok: false, error: "El nombre no puede quedar vacío" });
+    res.json({ ok: true, familiar: await db.updateFamiliar(f.id, { nombre, dni, obra_social }) });
+  } catch (err) { console.error("[PUT familiares]", err.message); res.status(500).json({ ok: false, error: err.message }); }
+});
+
+app.delete("/familiares/:id", authMiddleware, async (req, res) => {
+  try {
+    const f = await familiarDelConsultorio(req.params.id, consultorioDe(req));
+    if (!f) return res.status(404).json({ ok: false, error: "Persona no encontrada" });
+    // Con turnos futuros no se quita: el recordatorio dejaría de decir para quién es
+    const { rows } = await db.pool.query(
+      "SELECT COUNT(*)::int AS n FROM turnos WHERE familiar_id = $1 AND inicio > NOW() AND estado NOT IN ('cancelado', 'reprogramado', 'aca', 'asa')", [f.id]);
+    if (rows[0].n > 0) return res.status(409).json({ ok: false, error: `${f.nombre} tiene ${rows[0].n} turno(s) futuro(s). Cancelalos antes de quitarla del grupo.` });
+    await db.deleteFamiliar(f.id);
+    console.log(`[familiar] ${req.user.email} quitó a ${f.nombre} del grupo de ${f.telefono_titular}`);
+    res.json({ ok: true });
+  } catch (err) { console.error("[DELETE familiares]", err.message); res.status(500).json({ ok: false, error: err.message }); }
 });
 
 // Parsea VCF e importa pacientes (una o más veces — idempotente por ON CONFLICT DO NOTHING)
@@ -1273,7 +1522,8 @@ const ADMIN_MIA_TOOLS = [
         mensaje:         { type: "string", description: "Texto completo del mensaje (para mostrar en el panel)" },
         duracion_min:    { type: "integer", description: "Duración del turno en minutos: la misma que usaste en ver_disponibilidad_rango (la de la práctica)." },
         fecha_desde:     { type: "string", description: "Fecha inicio del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" },
-        fecha_hasta:     { type: "string", description: "Fecha fin del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" }
+        fecha_hasta:     { type: "string", description: "Fecha fin del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" },
+        familiar_id:     { type: "integer", description: "Solo si el turno es para una persona de un grupo familiar: el familiar_id que devolvió buscar_paciente. En ese caso 'telefono' es el del titular de esa misma línea." }
       },
       required: ["telefono", "nombre_paciente", "motivo", "opciones", "mensaje"]
     }
@@ -1310,6 +1560,8 @@ En preparar_mensaje_paciente usá estos campos:
 El template que se envía al paciente es exactamente:
 "Hola [nombre]! Te escribe Mía, la asistente del [consultorio]. El doctor me pidió coordinarte un turno para tu [motivo]. Tengo estas opciones disponibles:\n\n[opciones]\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias."
 El nombre del consultorio lo completa el sistema; no hace falta pasarlo.
+
+GRUPO FAMILIAR: algunos pacientes no tienen WhatsApp propio y están en el grupo familiar de un titular (buscar_paciente los muestra con "grupo familiar de …" y un familiar_id). Para coordinarles un turno pasá a preparar_mensaje_paciente el familiar_id y el teléfono del titular de esa misma línea: el mensaje le llega al titular y el sistema aclara para quién es el turno.
 
 Hablá de forma directa y profesional. No necesitás ser formal con el doctor, podés ser conciso.`;
 }
@@ -1356,9 +1608,15 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
       let result = "";
       try {
         if (name === "buscar_paciente") {
-          const rows = await db.searchPatients(input.nombre, consultorio_id);
-          if (!rows.length) result = "No encontré ningún paciente con ese nombre.";
-          else result = rows.map(p => `• ${p.nombre} — tel: ${p.telefono}${p.obra_social ? " — " + p.obra_social : ""}`).join("\n");
+          const [rows, fams] = await Promise.all([
+            db.searchPatients(input.nombre, consultorio_id),
+            db.searchFamiliares(input.nombre, consultorio_id).catch(() => []),
+          ]);
+          const lineas = [
+            ...rows.map(p => `• ${p.nombre} — tel: ${p.telefono}${p.obra_social ? " — " + p.obra_social : ""}`),
+            ...fams.map(f => `• ${f.nombre} — grupo familiar de ${f.titular_nombre || f.telefono} — tel del titular: ${f.telefono}${f.obra_social ? " — " + f.obra_social : ""} — familiar_id: ${f.familiar_id}`),
+          ];
+          result = lineas.length ? lineas.join("\n") : "No encontré ningún paciente con ese nombre.";
         }
         else if (name === "ver_disponibilidad_rango") {
           // Guardar el rango consultado para inyectarlo en preparar_mensaje_paciente
@@ -1384,7 +1642,8 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           else result = slots.map(s => `• ${s.label || s.fecha_hora}`).join("\n");
         }
         else if (name === "preparar_mensaje_paciente") {
-          const { nombre_paciente, motivo, opciones, mensaje: msgPaciente } = input;
+          const { opciones, mensaje: msgPaciente } = input;
+          let { nombre_paciente, motivo } = input;
           // El teléfono lo escribe el modelo: solo se envía si corresponde a una ficha de este consultorio
           let fichaPaciente = null;
           for (const tel of variantesTelefono(input.telefono)) {
@@ -1398,6 +1657,15 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           }
           const telefono = fichaPaciente.telefono;
           telefonoPaciente = telefono;
+          // Turno para una persona del grupo familiar: el mensaje le llega al titular
+          let familiarCoord = null;
+          if (input.familiar_id) {
+            familiarCoord = await db.getFamiliar(parseInt(input.familiar_id)).catch(() => null);
+            if (!familiarCoord || familiarCoord.telefono_titular !== telefono) {
+              result = `Error: el familiar_id ${input.familiar_id} no pertenece al grupo familiar del teléfono ${input.telefono}. NO se envió nada. Usá buscar_paciente y copiá el familiar_id y el teléfono del titular de la misma línea.`;
+              throw Object.assign(new Error(result), { yaFormateado: true });
+            }
+          }
           // Solo usar el rango si el modelo lo pasó explícitamente (doctor especificó fechas).
           // rangoConsultado NO se inyecta aquí: es el rango de búsqueda interna, no una restricción del doctor.
           const fecha_desde = input.fecha_desde || null;
@@ -1413,6 +1681,11 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           const consultorioDb = (await buscarConsultorio(senderUser?.consultorio_id)) || (await buscarConsultorio(consultorio_id));
           const nombreConsultorio = consultorioDb?.nombre || "consultorio";
           console.log(`[admin-mia] nombre consultorio: "${nombreConsultorio}" (consultorio_id=${consultorio_id}, del usuario=${senderUser?.consultorio_id}, encontrado id=${consultorioDb?.id})`);
+          // Grupo familiar: se saluda al titular y el motivo dice para quién es el turno
+          if (familiarCoord) {
+            if (fichaPaciente.nombre && fichaPaciente.nombre !== "Paciente") nombre_paciente = fichaPaciente.nombre.split(" ")[0];
+            motivo = `${motivo} (para ${familiarCoord.nombre})`;
+          }
           // coordinacion_turno_v2 se creó en Meta con idioma inglés (el texto es en español)
           const paramsV2 = [nombre_paciente, nombreConsultorio, motivo, opcionesSanitized];
           let textoEnviado;
@@ -1429,11 +1702,13 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           // La coordinación guarda la duración con la que se buscaron las opciones enviadas
           const duracionTurno = duracionConsultada || parseInt(input.duracion_min) || 30;
           console.log(`[admin-mia] coordinación con duración ${duracionTurno} min (búsqueda: ${duracionConsultada ?? "-"}, modelo: ${input.duracion_min ?? "-"})`);
-          const task = await db.createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min: duracionTurno, duracion_definida: true, created_by: senderUser?.nombre || senderUser?.email || "doctor", opciones: opcionesSanitized });
+          const task = await db.createPendingTask({ telefono, motivo, fecha_desde, fecha_hasta, duracion_min: duracionTurno, duracion_definida: true, created_by: senderUser?.nombre || senderUser?.email || "doctor", opciones: opcionesSanitized, familiar_id: familiarCoord?.id || null });
           if (task?.id) await db.updatePendingTaskStatus(task.id, "sent").catch(() => {});
           pendingTaskId = task?.id || pendingTaskId;
           accion = { tipo: "template_enviado", telefono, nombre_paciente, mensaje: msgPaciente };
-          result = `✓ Mensaje enviado por WhatsApp a ${nombre_paciente}. Cuando el paciente responda, Mía coordinará el turno.`;
+          result = familiarCoord
+            ? `✓ Mensaje enviado por WhatsApp a ${nombre_paciente} (titular) para coordinar el turno de ${familiarCoord.nombre}. Cuando responda, Mía coordinará el turno.`
+            : `✓ Mensaje enviado por WhatsApp a ${nombre_paciente}. Cuando el paciente responda, Mía coordinará el turno.`;
         }
       } catch (err) { result = err.yaFormateado ? err.message : `Error: ${err.message}`; }
       acciones.push({ herramienta: name, datos: input, ok: !String(result).startsWith("Error"), resultado: String(result).slice(0, 600) });
@@ -1504,6 +1779,15 @@ app.post("/admin/pending-tasks/:id/dismiss", authMiddleware, async (req, res) =>
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Crea la ficha si no existe. Si existe, solo reemplaza el nombre provisorio ("Paciente" o vacío):
+// nunca pisa el nombre real del titular con el de un evento de Calendar (puede ser de su grupo familiar).
+async function asegurarPaciente(telefono, nombre, consultorio_id) {
+  const existente = await db.getPatient(telefono);
+  if (!existente) return db.upsertPatient({ telefono, nombre: nombre || "Paciente", consultorio_id });
+  if (nombre && (!existente.nombre || existente.nombre === "Paciente")) return db.updatePatientData(telefono, { nombre });
+  return existente;
+}
+
 // ─────────────────────────────────────────────
 //  TURNOS DEL DÍA
 // ─────────────────────────────────────────────
@@ -1523,10 +1807,19 @@ app.get("/appointments/day", authMiddleware, async (req, res) => {
 // Crear turno manual desde el panel
 app.post("/appointments/manual", authMiddleware, async (req, res) => {
   try {
-    const { telefono, nombre, fecha, hora, detalle, duracion_min, enviar_whatsapp } = req.body;
+    const { telefono, fecha, hora, detalle, duracion_min, enviar_whatsapp } = req.body;
+    let { nombre } = req.body;
     if (!fecha || !hora || !detalle) return res.status(400).json({ ok: false, error: "Faltan campos obligatorios" });
 
     const consultorioId = consultorioDe(req);
+    // Turno de una persona del grupo familiar: tiene que pertenecer al teléfono elegido
+    let familiar = null, titular = null;
+    if (req.body.familiar_id) {
+      familiar = await familiarDelConsultorio(req.body.familiar_id, consultorioId);
+      if (!familiar || familiar.telefono_titular !== telefono) return res.status(400).json({ ok: false, error: "Esa persona no pertenece al grupo familiar de ese teléfono" });
+      titular = await db.getPatient(telefono);
+      nombre = familiar.nombre;
+    }
     const perfil  = await getPerfilActivo(consultorioId);
     const consultorio = await db.getConsultorio(consultorioId);
     const creds   = credsCalendar(perfil);
@@ -1536,8 +1829,9 @@ app.post("/appointments/manual", authMiddleware, async (req, res) => {
     const result = await createAppointment({
       paciente_nombre:      nombre || "Paciente",
       paciente_telefono:    telefono || "",
-      paciente_dni:         "",
-      paciente_obra_social: "",
+      paciente_dni:         familiar?.dni || "",
+      paciente_obra_social: familiar?.obra_social || "",
+      responsable:          familiar ? (titular?.nombre || "titular del teléfono") : undefined,
       fecha_hora,
       tipo_practica: detalle,
       duracion_minutos: parseInt(duracion_min) || 30,
@@ -1549,7 +1843,7 @@ app.post("/appointments/manual", authMiddleware, async (req, res) => {
     if (result.event_id && telefono) {
       const sender = await db.getUserByEmail(req.user.email).catch(() => null);
       await db.registrarTurno({
-        consultorio_id: consultorioId, event_id: result.event_id, telefono, nombre: nombre || null,
+        consultorio_id: consultorioId, event_id: result.event_id, telefono, nombre: nombre || null, familiar_id: familiar?.id || null,
         practica: detalle, inicio: inicioTurno(fecha_hora), duracion_min: parseInt(duracion_min) || 30,
         origen: "panel", detalle: `agendado desde el panel por ${sender?.nombre || req.user.email}`,
       }).catch(e => console.error("[turnos] error registrando:", e.message));
@@ -1560,13 +1854,16 @@ app.post("/appointments/manual", authMiddleware, async (req, res) => {
       const fechaLabel = new Date(`${fecha}T12:00:00-03:00`).toLocaleDateString("es-AR", {
         weekday: "long", day: "numeric", month: "long", timeZone: "America/Argentina/Buenos_Aires",
       });
-      const primerNombre = (nombre || "").split(" ")[0] || "paciente";
-      await sendWhatsAppTemplate(telefono, "turno_manual", [primerNombre, fechaLabel, hora, detalle], perfil)
+      // Grupo familiar: se saluda al titular y el motivo aclara para quién es el turno
+      const saludo = familiar ? (titular?.nombre && titular.nombre !== "Paciente" ? titular.nombre : "") : (nombre || "");
+      const primerNombre = saludo.split(" ")[0] || "paciente";
+      const motivoMsg = familiar ? `${detalle} (para ${familiar.nombre})` : detalle;
+      await sendWhatsAppTemplate(telefono, "turno_manual", [primerNombre, fechaLabel, hora, motivoMsg], perfil)
         .catch(e => console.error("[manual] error enviando template:", e.message));
 
       // Guardar en historial
-      const msgHistorial = `Hola ${primerNombre}! Tu turno quedó confirmado para el ${fechaLabel} a las ${hora}. Motivo: ${detalle}. Por cualquier cambio escribinos. Que tengas buen dia.`;
-      await db.upsertPatient({ telefono, nombre: nombre || "Paciente", consultorio_id: consultorioId });
+      const msgHistorial = `Hola ${primerNombre}! Tu turno quedó confirmado para el ${fechaLabel} a las ${hora}. Motivo: ${motivoMsg}. Por cualquier cambio escribinos. Que tengas buen dia.`;
+      await asegurarPaciente(telefono, familiar ? null : nombre, consultorioId);
       const ts = new Date().toISOString();
       await db.addMessage(telefono, "assistant", msgHistorial, ts, true, "Sistema");
       let hist = await db.getClaudeHistory(telefono);
@@ -1590,7 +1887,7 @@ app.post("/appointments/manual", authMiddleware, async (req, res) => {
 
 app.post("/appointments/reminder", authMiddleware, async (req, res) => {
   try {
-    const { telefono, nombre, hora, practica, fecha } = req.body;
+    const { telefono, nombre, hora, practica, fecha, responsable } = req.body;
     if (!telefono) return res.status(400).json({ ok: false, error: "Falta el teléfono" });
 
     const consultorioId = consultorioDe(req);
@@ -1612,12 +1909,14 @@ app.post("/appointments/reminder", authMiddleware, async (req, res) => {
       cuandoLabel = `el ${fechaFormateada} a las ${hora}`;
     }
 
-    const msg = `Hola${nombre ? " " + nombre.split(" ")[0] : ""}! 👋 Te recordamos tu turno de ${practica || "consulta"} ${cuandoLabel}. Por cualquier cambio escribinos. — ${consultorio?.nombre || "El consultorio"}`;
+    const msg = responsable
+      ? `Hola ${responsable.split(" ")[0]}! 👋 Te recordamos el turno de ${nombre || "tu familiar"} de ${practica || "consulta"} ${cuandoLabel}. Por cualquier cambio escribinos. — ${consultorio?.nombre || "El consultorio"}`
+      : `Hola${nombre ? " " + nombre.split(" ")[0] : ""}! 👋 Te recordamos tu turno de ${practica || "consulta"} ${cuandoLabel}. Por cualquier cambio escribinos. — ${consultorio?.nombre || "El consultorio"}`;
 
     await sendWhatsAppMessage(telefono, msg, perfil);
 
     // Asegurar que el paciente existe en la DB para poder guardar el mensaje
-    await db.upsertPatient({ telefono, nombre: nombre || "Paciente", consultorio_id: consultorioId });
+    await asegurarPaciente(telefono, responsable || nombre, consultorioId);
 
     // Guardar en messages para que aparezca en el panel de conversaciones
     const sender = await db.getUserByEmail(req.user.email);
@@ -1703,14 +2002,16 @@ app.post("/appointments/block", authMiddleware, async (req, res) => {
         const fechaLabel = new Date(`${fecha}T${hora_inicio}:00-03:00`).toLocaleDateString("es-AR", {
           weekday: "long", day: "numeric", month: "long", timeZone: "America/Argentina/Buenos_Aires",
         });
-        const nombre = p.nombre ? p.nombre.split(" ")[0] : "paciente";
+        // Turno de una persona del grupo familiar: se saluda al responsable y se aclara de quién era
+        const nombre = ((p.responsable || p.nombre || "").split(" ")[0]) || "paciente";
+        const fechaMsg = p.responsable && p.nombre ? `${fechaLabel} (de ${p.nombre})` : fechaLabel;
 
         // Usar template aprobada para poder notificar fuera de la ventana de 24hs
-        await sendWhatsAppTemplate(p.telefono, "cancelacion_turno", [nombre, fechaLabel, p.hora], perfil);
+        await sendWhatsAppTemplate(p.telefono, "cancelacion_turno", [nombre, fechaMsg, p.hora], perfil);
 
         // Guardar en historial para que aparezca en el panel y el agente tenga contexto
-        const msgHistorial = `Hola ${nombre}! Te avisamos que tu turno del ${fechaLabel} a las ${p.hora} fue cancelado por el consultorio. Disculpá los inconvenientes. Si querés, respondé este mensaje y te ayudo a encontrar otro horario disponible.`;
-        await db.upsertPatient({ telefono: p.telefono, nombre: p.nombre || "Paciente", consultorio_id: consultorioId });
+        const msgHistorial = `Hola ${nombre}! Te avisamos que tu turno del ${fechaMsg} a las ${p.hora} fue cancelado por el consultorio. Disculpá los inconvenientes. Si querés, respondé este mensaje y te ayudo a encontrar otro horario disponible.`;
+        await asegurarPaciente(p.telefono, p.responsable || p.nombre, consultorioId);
         const ts = new Date().toISOString();
         await db.addMessage(p.telefono, "assistant", msgHistorial, ts, true, "Sistema");
         let hist = await db.getClaudeHistory(p.telefono);
@@ -2129,8 +2430,9 @@ app.post("/admin/recordatorios/:eventId/enviar", authMiddleware, async (req, res
     const [perfil, consultorio, sender] = await Promise.all([
       getPerfilActivo(consultorio_id), db.getConsultorio(consultorio_id), db.getUserByEmail(req.user.email).catch(() => null),
     ]);
+    // Turno de una persona del grupo familiar: "tiene turno para Elena Gómez MAÑANA 15/12" (mismo template)
     const params = [
-      consultorio?.nombre || "consultorio", cuandoTurno(turno.inicio), horaTurno(turno.inicio),
+      consultorio?.nombre || "consultorio", `${turno.familiar_id && turno.nombre ? `para ${turno.nombre} ` : ""}${cuandoTurno(turno.inicio)}`, horaTurno(turno.inicio),
       String(parseInt(cfg.horas_confirmacion) || 4), String(parseInt(cfg.tolerancia_llegada_min) || 15),
       String(parseInt(cfg.cancelacion_anticipacion_hs) || 24), direccion,
     ];
@@ -2138,10 +2440,11 @@ app.post("/admin/recordatorios/:eventId/enviar", authMiddleware, async (req, res
     if (!ok) return res.status(502).json({ ok: false, error: "Meta rechazó el envío. Revisá que el template recordatorio_turno esté aprobado (ver log)." });
 
     const quien = sender?.nombre || req.user.email;
-    await db.marcarRecordatorioEnviado(turno.event_id, `enviado por ${quien}`);
+    // El id del mensaje permite saber a qué recordatorio responde el paciente cuando toca un botón
+    await db.marcarRecordatorioEnviado(turno.event_id, `enviado por ${quien}`, ok);
     const texto = `Hola! Le escribimos del consultorio ${params[0]} para recordarle que tiene turno ${params[1]} a las ${params[2]}.\n\n👉 Por favor responda SI para confirmar o NO para cancelar.\n\n⏱️ De no recibir confirmación en las próximas ${params[3]} horas, el turno podrá ser anulado y reasignado a otro paciente.\n\n‼️ Recuerde que la tolerancia máxima de espera es de ${params[4]} minutos, pasado ese tiempo NO será atendido/a.\n\n⛔ En caso de no poder asistir, le pedimos avisar con al menos ${params[5]} hs de anticipación. De lo contrario, deberá abonar la consulta.\n\n📍 ${params[6]}\n\nMuchas gracias.`;
     if (!(await db.getPatient(turno.telefono))) {
-      await db.upsertPatient({ telefono: turno.telefono, nombre: turno.nombre || "Paciente", consultorio_id });
+      await db.upsertPatient({ telefono: turno.telefono, nombre: (!turno.familiar_id && turno.nombre) || "Paciente", consultorio_id });
     }
     await db.addMessage(turno.telefono, "assistant", texto, new Date().toISOString(), true, "recordatorio");
     await agregarAlHistorialMia(turno.telefono, "[El consultorio envió el recordatorio del turno]", texto);
@@ -2166,7 +2469,12 @@ async function importarTurnosDeMia(consultorio_id = DEFAULT_CONSULTORIO_ID) {
   const turnos = await listarTurnosDeMia({ creds: credsCalendar(perfil) });
   let importados = 0;
   for (const t of turnos) {
-    const r = await db.registrarTurno({ ...t, consultorio_id, origen: "importado", conEvento: false }).catch(() => null);
+    let familiar_id = null;
+    if (t.responsable) {
+      const fams = await db.getFamiliares(t.telefono).catch(() => []);
+      familiar_id = fams.find(f => mismaPersona(f.nombre, t.nombre))?.id || null;
+    }
+    const r = await db.registrarTurno({ ...t, familiar_id, consultorio_id, origen: "importado", conEvento: false }).catch(() => null);
     if (r) importados++;
   }
   console.log(`[turnos] importación: ${importados} nuevos de ${turnos.length} turnos futuros de Mía en Calendar`);

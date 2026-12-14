@@ -13,6 +13,13 @@
     .header-title { font-size: 17px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .header-sub { font-size: 12px; color: #8696a0; margin-top: 1px; }
     .header-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    /* Anchos intermedios: el título no se pisa; si los botones no entran, la fila se desplaza */
+    @media (min-width: 641px) and (max-width: 1200px) {
+      .header-left { flex: 0 0 auto; }
+      .header-right { flex-shrink: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; margin-left: 12px; }
+      .header-right::-webkit-scrollbar { display: none; }
+      .header-right > * { flex-shrink: 0; white-space: nowrap; }
+    }
     .live-badge { background: #00a884; color: white; font-size: 11px; padding: 3px 10px; border-radius: 12px; font-weight: 600; }
     /* Menú móvil */
     .menu-btn { background: #2a3942; border: none; color: #e9edef; font-size: 18px; padding: 4px 10px; border-radius: 8px; cursor: pointer; display: none; }
@@ -23,6 +30,7 @@
       box-shadow: 0 8px 24px rgba(0,0,0,0.4);
     }
     .dropdown-menu.show { display: block; }
+    [hidden] { display: none !important; }
     .dropdown-item { display: block; width: 100%; text-align: left; background: none; border: none; padding: 10px 16px; color: #e9edef; font-size: 14px; cursor: pointer; }
     .dropdown-item:hover { background: #2a3942; }
     .dropdown-item.danger { color: #ff6b6b; }
@@ -284,6 +292,7 @@
     <button class="nav-view-btn" id="btnViewPacientes" onclick="setView('pacientes')">👤 Pacientes</button>
     <button class="nav-view-btn" id="btnViewCoord" onclick="setView('coordinaciones')">🗂 Coordinaciones</button>
     <button class="nav-view-btn" id="btnViewNotif" onclick="setView('notificaciones')">🔔 Notificaciones</button>
+    <button class="nav-view-btn" id="btnViewGrupos" onclick="setView('grupos')">👪 Grupos</button>
     <button class="nav-action-btn" id="btnMiaChat" onclick="toggleMiaChat()">✦ Mía</button>
     <button class="nav-action-btn" onclick="abrirConfig()">⚙ Config</button>
     <button class="nav-action-btn danger" onclick="logout()">Salir</button>
@@ -295,6 +304,7 @@
     <button class="dropdown-item" onclick="closeMenu();setView('pacientes')">👤 Pacientes</button>
     <button class="dropdown-item" onclick="closeMenu();setView('coordinaciones')">🗂 Coordinaciones</button>
     <button class="dropdown-item" onclick="closeMenu();setView('notificaciones')">🔔 Notificaciones</button>
+    <button class="dropdown-item" onclick="closeMenu();setView('grupos')">👪 Grupos familiares</button>
     <button class="dropdown-item" onclick="closeMenu();toggleMiaChat()">✦ Consultar a Mía</button>
     <button class="dropdown-item" onclick="closeMenu();abrirConfig()">⚙ Config</button>
     <button class="dropdown-item danger" onclick="closeMenu();logout()">Salir</button>
@@ -350,6 +360,41 @@
       <div style="font-size:12px;color:#8696a0;margin-top:2px">Confirmaciones, ACA, ASA, turnos nuevos y cancelaciones</div>
     </div>
     <div id="novLista"><div class="turnos-empty">Cargando...</div></div>
+  </div>
+
+  <!-- Vista Grupos familiares: titulares con personas a su cargo -->
+  <div class="turnos-panel" id="gruposPanel" style="padding:20px 24px;overflow-y:auto;gap:14px">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <div style="flex:1;min-width:200px">
+        <div style="font-size:16px;font-weight:600;color:#e9edef">Grupos familiares</div>
+        <div style="font-size:12px;color:#8696a0;margin-top:2px">Pacientes sin WhatsApp propio, a cargo de un titular. Sus turnos y recordatorios van al teléfono del titular.</div>
+      </div>
+      <button class="btn btn-primary" style="font-size:12px;padding:6px 12px" onclick="abrirFamiliarModal()">+ Agregar persona</button>
+    </div>
+    <input class="modal-input" id="grpBusqueda" type="text" placeholder="Filtrar por titular, persona o teléfono…" oninput="renderGrupos()" />
+    <div id="grpLista"><div class="turnos-empty">Cargando…</div></div>
+  </div>
+
+  <!-- Modal persona del grupo familiar (alta y edición) -->
+  <div id="famOverlay" hidden style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:300;display:flex;align-items:center;justify-content:center;padding:16px" onclick="if(event.target===this)cerrarFamiliarModal()">
+    <div style="background:#1f2c34;border-radius:10px;padding:20px;width:400px;max-width:100%;box-shadow:0 4px 24px #0008">
+      <div style="font-size:14px;font-weight:600;color:#e9edef;margin-bottom:14px" id="famTitulo">Agregar persona al grupo familiar</div>
+      <div class="modal-field" id="famTitularBox" style="position:relative">
+        <label class="modal-label">Titular (quien tiene el WhatsApp)</label>
+        <input class="modal-input" id="famTitularBusqueda" type="text" placeholder="Buscar paciente por nombre…" autocomplete="off" oninput="buscarTitularFam(this.value)" />
+        <div id="famTitularDropdown" hidden style="position:absolute;top:100%;left:0;right:0;background:#202c33;border:1px solid #2a3942;border-radius:8px;z-index:310;max-height:180px;overflow-y:auto;margin-top:2px"></div>
+        <div id="famTitularSel" style="font-size:12px;color:#7ecbff;margin-top:4px"></div>
+      </div>
+      <div class="modal-field"><label class="modal-label">Nombre y apellido</label><input class="modal-input" id="famNombre" type="text" placeholder="Ej: Elena Gómez" /></div>
+      <div class="modal-row">
+        <div class="modal-field"><label class="modal-label">Obra social</label><input class="modal-input" id="famOS" type="text" /></div>
+        <div class="modal-field"><label class="modal-label">DNI</label><input class="modal-input" id="famDNI" type="text" /></div>
+      </div>
+      <div class="modal-actions" style="margin-top:8px">
+        <button class="btn" onclick="cerrarFamiliarModal()">Cancelar</button>
+        <button class="btn btn-primary" id="famGuardarBtn" onclick="guardarFamiliar()">Guardar</button>
+      </div>
+    </div>
   </div>
 
   <!-- Vista Coordinaciones: historial del equipo con Mía -->
@@ -478,6 +523,7 @@
       <label class="modal-label">Buscar paciente</label>
       <input class="modal-input" id="tBusqueda" type="text" placeholder="Escribí apellido o nombre..." autocomplete="off" oninput="buscarPaciente(this.value)" />
       <div id="tBusquedaDropdown" style="display:none;position:absolute;top:100%;left:0;right:0;background:#202c33;border:1px solid #2a3942;border-radius:8px;z-index:200;max-height:180px;overflow-y:auto;margin-top:2px"></div>
+      <div id="tFamiliarHint" hidden style="font-size:11px;color:#7ecbff;margin-top:4px"></div>
     </div>
 
     <div class="modal-row">
@@ -1110,7 +1156,9 @@
         ${patient.obra_social ? `<div>OS: <span>${patient.obra_social}</span></div>` : ""}
         <div>Mensajes: <span>${patient.total_mensajes}</span></div>
         <div>Desde: <span>${fmtDate(patient.created_at)}</span></div>
+        <div id="pdbGrupo" hidden></div>
       </div>`;
+    mostrarGrupoEnBarra(patient.telefono);
     const area = document.getElementById("messagesArea");
     if (area) {
       area.addEventListener("scroll", () => { userScrolling = true; clearTimeout(scrollTimer); scrollTimer = setTimeout(() => { userScrolling = false; }, 5000); });
@@ -1228,8 +1276,15 @@
   let _practicasCache = [];
   let _busquedaTimer = null;
 
+  let _tFamiliarId = null; // turno para una persona del grupo familiar del teléfono elegido
+  function limpiarFamiliarTurno() {
+    _tFamiliarId = null;
+    const h = document.getElementById("tFamiliarHint"); h.hidden = true; h.textContent = "";
+  }
+
   async function abrirNuevoTurno(fechaPreset) {
     // Reset campos
+    limpiarFamiliarTurno();
     document.getElementById("tBusqueda").value = "";
     document.getElementById("tNombre").value = "";
     document.getElementById("tTelefono").value = "";
@@ -1288,18 +1343,20 @@
   }
 
   function buscarPaciente(q) {
+    limpiarFamiliarTurno();
     clearTimeout(_busquedaTimer);
     const dd = document.getElementById("tBusquedaDropdown");
     if (q.length < 2) { dd.style.display = "none"; return; }
     _busquedaTimer = setTimeout(async () => {
       try {
-        const res = await fetch(`${API}/patients/search?q=${encodeURIComponent(q)}`, { headers: authH() }).then(r => r.json());
+        const res = await fetch(`${API}/patients/search?incluir_familiares=1&q=${encodeURIComponent(q)}`, { headers: authH() }).then(r => r.json());
         if (!res.length) { dd.style.display = "none"; return; }
         dd.innerHTML = res.map(p =>
           `<div onclick="seleccionarPaciente(${JSON.stringify(p).replace(/"/g,'&quot;')})"
                 style="padding:10px 14px;cursor:pointer;border-bottom:1px solid #2a3942;font-size:13px;color:#e9edef"
                 onmouseover="this.style.background='#2a3942'" onmouseout="this.style.background=''">`+
           `<strong>${escHtml(p.nombre)}</strong> <span style="color:#8696a0">${p.telefono}</span>`+
+          `${p.tipo === "familiar" ? ` · <span style="color:#7ecbff">👪 grupo de ${escHtml(p.titular_nombre || p.telefono)}</span>` : ""}`+
           `${p.obra_social ? ` · <span style="color:#8696a0">${escHtml(p.obra_social)}</span>` : ""}</div>`
         ).join("");
         dd.style.display = "block";
@@ -1312,6 +1369,13 @@
     document.getElementById("tNombre").value = p.nombre;
     document.getElementById("tTelefono").value = p.telefono;
     document.getElementById("tBusquedaDropdown").style.display = "none";
+    limpiarFamiliarTurno();
+    if (p.tipo === "familiar") {
+      _tFamiliarId = p.familiar_id;
+      const h = document.getElementById("tFamiliarHint");
+      h.textContent = `👪 Grupo familiar de ${p.titular_nombre || p.telefono}: el turno queda a nombre de ${p.nombre} y el mensaje le llega a ${p.titular_nombre || "el titular"}.`;
+      h.hidden = false;
+    }
   }
 
   async function confirmarTurnoManual() {
@@ -1332,7 +1396,7 @@
     btn.disabled = true;
 
     try {
-      const body = { nombre, telefono, detalle, fecha, hora, duracion_min: duracion, enviar_whatsapp: enviarWA && !!telefono };
+      const body = { nombre, telefono, detalle, fecha, hora, duracion_min: duracion, enviar_whatsapp: enviarWA && !!telefono, ...(_tFamiliarId ? { familiar_id: _tFamiliarId } : {}) };
       const res = await fetch(`${API}/appointments/manual`, { method: "POST", headers: authH(), body: JSON.stringify(body) }).then(r => r.json());
       if (res.ok || res.id) {
         showToast(enviarWA && telefono ? "Turno creado y mensaje enviado" : "Turno creado");
@@ -1914,6 +1978,9 @@
             <div style="font-size:11px;color:#8696a0">${escHtml(p.telefono)}</div>
           </div>
           ${p.obra_social ? `<div style="font-size:11px;color:#8696a0;white-space:nowrap">${escHtml(p.obra_social)}</div>` : ""}
+          ${p.familiares > 0
+            ? `<button class="pac-edit-btn" title="Ver grupo familiar" data-tel="${encodeURIComponent(p.telefono)}" onclick="verGrupoDe(decodeURIComponent(this.dataset.tel))">👪 ${p.familiares}</button>`
+            : `<button class="pac-edit-btn" title="Agregar una persona a su cargo" data-tel="${encodeURIComponent(p.telefono)}" data-nombre="${encodeURIComponent(p.nombre || "")}" onclick="abrirFamiliarModal({ telefono: decodeURIComponent(this.dataset.tel), titular_nombre: decodeURIComponent(this.dataset.nombre) })">+ Familiar</button>`}
           <button class="pac-edit-btn" onclick='abrirEditPac(${JSON.stringify(p)})'>Editar</button>
           <button class="pac-edit-btn pac-del-btn" data-tel="${encodeURIComponent(p.telefono)}" data-nombre="${encodeURIComponent(p.nombre || "")}" onclick="eliminarPaciente(this)">Eliminar</button>
         </div>
@@ -2419,13 +2486,16 @@
     const esPacientes = vista === "pacientes";
     const esCoord     = vista === "coordinaciones";
     const esNotif     = vista === "notificaciones";
-    const esChats     = !esTurnos && !esPacientes && !esCoord && !esNotif;
+    const esGrupos    = vista === "grupos";
+    const esChats     = !esTurnos && !esPacientes && !esCoord && !esNotif && !esGrupos;
     document.getElementById("sidebar").style.display        = esChats ? "" : "none";
     document.getElementById("convoPanel").style.display     = esChats ? "" : "none";
     document.getElementById("turnosPanel").classList.toggle("visible", esTurnos);
     document.getElementById("pacientesPanel").classList.toggle("visible", esPacientes);
     document.getElementById("coordPanel").classList.toggle("visible", esCoord);
     document.getElementById("notifPanel").classList.toggle("visible", esNotif);
+    document.getElementById("gruposPanel").classList.toggle("visible", esGrupos);
+    document.getElementById("btnViewGrupos").classList.toggle("active", esGrupos);
     document.getElementById("btnViewNotif").classList.toggle("active", esNotif);
     document.getElementById("btnViewChats").classList.toggle("active", esChats);
     document.getElementById("btnViewTurnos").classList.toggle("active", esTurnos);
@@ -2435,6 +2505,149 @@
     if (esPacientes) cargarPacientes(1);
     if (esCoord)     cargarCoordinaciones();
     if (esNotif)     { cargarRecordatorios(); cargarNovedades(); }
+    if (esGrupos)    cargarGrupos();
+  }
+
+  // ─── GRUPOS FAMILIARES ───────────────────────────────────────
+  let _grupos = [];
+  let _famEdit = null;     // persona en edición (null = alta)
+  let _famTitular = null;  // { telefono, titular_nombre } para el alta
+  let _famTimer = null;
+
+  async function cargarGrupos() {
+    const lista = document.getElementById("grpLista");
+    lista.innerHTML = '<div class="turnos-empty">Cargando…</div>';
+    try {
+      const r = await fetch(`${API}/admin/grupos-familiares`, { headers: authH() });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+      _grupos = await r.json();
+      renderGrupos();
+    } catch (e) { lista.innerHTML = `<div class="turnos-empty">Error cargando grupos: ${escHtml(String(e.message || e))}</div>`; }
+  }
+
+  function verGrupoDe(telefono) {
+    setView("grupos");
+    document.getElementById("grpBusqueda").value = telefono;
+  }
+
+  function renderGrupos() {
+    const lista = document.getElementById("grpLista");
+    const q = (document.getElementById("grpBusqueda").value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim();
+    const norm = t => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+    const grupos = q ? _grupos.filter(g => norm(g.nombre).includes(q) || String(g.telefono).includes(q) || (g.familiares || []).some(f => norm(f.nombre).includes(q))) : _grupos;
+    if (!_grupos.length) { lista.innerHTML = '<div class="turnos-empty">Todavía no hay grupos familiares. Se crean cuando un paciente pide turno para otra persona por WhatsApp, o con "+ Agregar persona".</div>'; return; }
+    if (!grupos.length) { lista.innerHTML = '<div class="turnos-empty">Sin resultados.</div>'; return; }
+    lista.innerHTML = grupos.map(g => `
+      <div style="background:#202c33;border:1px solid #2a3942;border-radius:12px;padding:12px 14px;margin-bottom:10px">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+          <div style="flex:1;min-width:160px">
+            <div style="font-weight:600;color:#e9edef">${escHtml(g.nombre || "Sin nombre")} <span style="font-size:11px;color:#8696a0;font-weight:400">· titular</span></div>
+            <div style="font-size:12px;color:#8696a0">📱 ${escHtml(g.telefono)}${g.obra_social ? " · " + escHtml(g.obra_social) : ""}</div>
+          </div>
+          <button class="pac-edit-btn" data-tel="${encodeURIComponent(g.telefono)}" data-nombre="${encodeURIComponent(g.nombre || "")}" onclick="abrirFamiliarModal({ telefono: decodeURIComponent(this.dataset.tel), titular_nombre: decodeURIComponent(this.dataset.nombre) })">+ Persona</button>
+        </div>
+        ${(g.familiares || []).map(f => `
+          <div style="display:flex;align-items:center;gap:10px;padding:8px 0 8px 14px;border-top:1px solid #2a3942;flex-wrap:wrap">
+            <div style="flex:1;min-width:160px">
+              <div style="color:#e9edef">👤 ${escHtml(f.nombre)}</div>
+              <div style="font-size:11px;color:#8696a0">${f.obra_social ? escHtml(f.obra_social) : "sin obra social"}${f.dni ? " · DNI " + escHtml(f.dni) : ""} · ${f.turnos} turno${f.turnos === 1 ? "" : "s"}${f.creado_por ? " · agregado por " + escHtml(f.creado_por) : ""}</div>
+            </div>
+            <button class="pac-edit-btn" data-f="${encodeURIComponent(JSON.stringify(f))}" onclick="abrirFamiliarModal(null, JSON.parse(decodeURIComponent(this.dataset.f)))">Editar</button>
+            <button class="pac-edit-btn pac-del-btn" data-id="${f.id}" data-nombre="${encodeURIComponent(f.nombre)}" onclick="quitarFamiliar(this)">Quitar</button>
+          </div>`).join("")}
+      </div>`).join("");
+  }
+
+  function abrirFamiliarModal(titular = null, familiar = null) {
+    _famEdit = familiar; _famTitular = titular;
+    document.getElementById("famTitulo").textContent = familiar ? "Editar persona del grupo familiar" : "Agregar persona al grupo familiar";
+    document.getElementById("famTitularBox").hidden = !!familiar;
+    document.getElementById("famTitularBusqueda").value = "";
+    document.getElementById("famTitularDropdown").hidden = true;
+    document.getElementById("famTitularSel").textContent = titular ? `Titular: ${titular.titular_nombre || ""} (${titular.telefono})` : "";
+    document.getElementById("famTitularBusqueda").hidden = !!titular;
+    document.getElementById("famNombre").value = familiar?.nombre || "";
+    document.getElementById("famOS").value = familiar?.obra_social || "";
+    document.getElementById("famDNI").value = familiar?.dni || "";
+    document.getElementById("famOverlay").hidden = false;
+    setTimeout(() => document.getElementById(titular || familiar ? "famNombre" : "famTitularBusqueda").focus(), 50);
+  }
+  function cerrarFamiliarModal() { document.getElementById("famOverlay").hidden = true; }
+
+  function buscarTitularFam(q) {
+    clearTimeout(_famTimer);
+    const dd = document.getElementById("famTitularDropdown");
+    if (q.trim().length < 2) { dd.hidden = true; return; }
+    _famTimer = setTimeout(async () => {
+      try {
+        const res = await fetch(`${API}/patients/search?q=${encodeURIComponent(q.trim())}`, { headers: authH() }).then(r => r.json());
+        if (!res.length) { dd.innerHTML = '<div style="padding:10px 14px;font-size:12px;color:#8696a0">Sin resultados. El titular tiene que ser un paciente con WhatsApp.</div>'; dd.hidden = false; return; }
+        dd.innerHTML = res.map(p => `<div data-tel="${encodeURIComponent(p.telefono)}" data-nombre="${encodeURIComponent(p.nombre || "")}"
+            onclick="elegirTitularFam(decodeURIComponent(this.dataset.tel), decodeURIComponent(this.dataset.nombre))"
+            style="padding:10px 14px;cursor:pointer;border-bottom:1px solid #2a3942;font-size:13px;color:#e9edef"
+            onmouseover="this.style.background='#2a3942'" onmouseout="this.style.background=''">
+            <strong>${escHtml(p.nombre || "Sin nombre")}</strong> <span style="color:#8696a0">${escHtml(p.telefono)}</span></div>`).join("");
+        dd.hidden = false;
+      } catch { dd.hidden = true; }
+    }, 280);
+  }
+  function elegirTitularFam(telefono, nombre) {
+    _famTitular = { telefono, titular_nombre: nombre };
+    document.getElementById("famTitularDropdown").hidden = true;
+    document.getElementById("famTitularBusqueda").value = nombre;
+    document.getElementById("famTitularSel").textContent = `Titular: ${nombre} (${telefono})`;
+    document.getElementById("famNombre").focus();
+  }
+
+  async function guardarFamiliar() {
+    const nombre = document.getElementById("famNombre").value.trim();
+    const datos = { nombre, obra_social: document.getElementById("famOS").value.trim(), dni: document.getElementById("famDNI").value.trim() };
+    if (!_famEdit && !_famTitular) { showToast("Elegí el titular"); return; }
+    if (nombre.split(/\s+/).length < 2) { showToast("Ingresá nombre y apellido"); return; }
+    const btn = document.getElementById("famGuardarBtn");
+    btn.disabled = true;
+    try {
+      const r = _famEdit
+        ? await fetch(`${API}/familiares/${_famEdit.id}`, { method: "PUT", headers: authH(), body: JSON.stringify(datos) })
+        : await fetch(`${API}/patients/${encodeURIComponent(_famTitular.telefono)}/familiares`, { method: "POST", headers: authH(), body: JSON.stringify(datos) });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) throw new Error(data.error || `Error ${r.status}`);
+      showToast(_famEdit ? "Datos actualizados" : `${nombre} agregada al grupo familiar`);
+      cerrarFamiliarModal();
+      if (document.getElementById("gruposPanel").classList.contains("visible")) cargarGrupos();
+      if (document.getElementById("pacientesPanel").classList.contains("visible")) cargarPacientes(_pacPage || 1);
+    } catch (e) { showToast(e.message); }
+    finally { btn.disabled = false; }
+  }
+
+  async function quitarFamiliar(btn) {
+    const nombre = decodeURIComponent(btn.dataset.nombre);
+    if (!confirm(`¿Quitar a ${nombre} del grupo familiar?\n\nSus turnos pasados quedan en el historial. Si tiene turnos futuros, primero hay que cancelarlos.`)) return;
+    btn.disabled = true;
+    try {
+      const r = await fetch(`${API}/familiares/${btn.dataset.id}`, { method: "DELETE", headers: authH() });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || `Error ${r.status}`);
+      showToast(`${nombre} quitada del grupo`);
+      cargarGrupos();
+    } catch (e) { showToast(e.message); btn.disabled = false; }
+  }
+
+  // Barra de datos del chat: personas a cargo del titular (cacheado 60 s)
+  const _grupoCache = new Map();
+  async function mostrarGrupoEnBarra(telefono) {
+    let c = _grupoCache.get(telefono);
+    if (!c || Date.now() - c.ts > 60000) {
+      try {
+        const r = await fetch(`${API}/patients/${encodeURIComponent(telefono)}/familiares`, { headers: authH() });
+        c = { ts: Date.now(), lista: r.ok ? await r.json() : [] };
+      } catch { c = { ts: Date.now(), lista: [] }; }
+      _grupoCache.set(telefono, c);
+    }
+    const el = document.getElementById("pdbGrupo");
+    if (!el || selectedTel !== telefono || !c.lista.length) return;
+    el.innerHTML = `👪 Grupo: <span>${c.lista.map(f => escHtml(f.nombre)).join(", ")}</span>`;
+    el.hidden = false;
   }
 
   // ─── NOTIFICACIONES (recordatorios manuales + novedades del día) ───────────
@@ -2487,15 +2700,15 @@
         <div style="font-weight:600;color:#e9edef;min-width:64px">${escHtml(t.hora)}</div>
         <div style="flex:1;min-width:180px">
           <div style="color:#e9edef">${escHtml(t.nombre || "Sin nombre")}</div>
-          <div style="font-size:12px;color:#8696a0">${escHtml(t.practica || "")}${t.telefono ? " · " + escHtml(t.telefono) : " · sin teléfono"}${enviado ? " · " + enviado : ""}</div>
+          <div style="font-size:12px;color:#8696a0">${escHtml(t.practica || "")}${t.telefono ? " · " + escHtml(t.telefono) : " · sin teléfono"}${t.responsable ? " · 👪 responsable: " + escHtml(t.responsable) : ""}${enviado ? " · " + enviado : ""}</div>
         </div>
         <span style="background:${est.bg};color:${est.fg};padding:2px 10px;border-radius:10px;font-size:12px;font-weight:600">${est.txt}</span>
-        ${puedeEnviar ? `<button class="btn-bloquear-rango" data-ev="${encodeURIComponent(t.event_id)}" onclick="enviarRecordatorio(decodeURIComponent(this.dataset.ev), this)">${txtBtn}</button>` : ""}
+        ${puedeEnviar ? `<button class="btn-bloquear-rango" data-ev="${encodeURIComponent(t.event_id)}" onclick="enviarRecordatorioNotif(decodeURIComponent(this.dataset.ev), this)">${txtBtn}</button>` : ""}
       </div>`;
     }).join("");
   }
 
-  async function enviarRecordatorio(eventId, btn, silencioso) {
+  async function enviarRecordatorioNotif(eventId, btn, silencioso) {
     if (btn) { btn.disabled = true; btn.textContent = "Enviando..."; }
     try {
       const r = await fetch(`${API}/admin/recordatorios/${encodeURIComponent(eventId)}/enviar`, { method: "POST", headers: authH() });
@@ -2517,7 +2730,7 @@
     let ok = 0; const errores = [];
     for (const [i, t] of pend.entries()) {
       btn.textContent = `Enviando ${i + 1}/${pend.length}...`;
-      const res = await enviarRecordatorio(t.event_id, null, true);
+      const res = await enviarRecordatorioNotif(t.event_id, null, true);
       if (res === true) ok++; else errores.push(`${t.nombre || t.telefono}: ${res}`);
     }
     showToast(errores.length ? `Enviados ${ok} de ${pend.length}. Fallaron: ${errores.join(" | ")}` : `Enviados ${ok} recordatorios`);
@@ -2537,7 +2750,7 @@
         return `<div style="display:flex;gap:12px;padding:8px 12px;border-bottom:1px solid #2a3942;font-size:13px;flex-wrap:wrap">
           <div style="color:#8696a0;min-width:44px">${horaAR(n.created_at)}</div>
           <div style="min-width:150px;color:#e9edef">${NOV_TIPOS[n.tipo] || escHtml(n.tipo)}</div>
-          <div style="flex:1;min-width:180px;color:#c9d1d6">${escHtml(n.nombre || n.telefono || "")}${turno ? ` · turno ${turno}` : ""}${n.detalle ? ` <span style="color:#8696a0">— ${escHtml(n.detalle)}</span>` : ""}</div>
+          <div style="flex:1;min-width:180px;color:#c9d1d6">${escHtml(n.nombre || n.telefono || "")}${n.responsable ? ` <span style="color:#8696a0">(👪 ${escHtml(n.responsable)})</span>` : ""}${turno ? ` · turno ${turno}` : ""}${n.detalle ? ` <span style="color:#8696a0">— ${escHtml(n.detalle)}</span>` : ""}</div>
         </div>`;
       }).join("");
     } catch (e) { lista.innerHTML = `<div class="turnos-empty">Error cargando novedades: ${escHtml(String(e.message || e))}</div>`; }
@@ -2660,10 +2873,11 @@
             <div class="turno-nombre">${escHtml(t.nombre || "Sin nombre")}</div>
             <div class="turno-practica">${escHtml(t.practica || "")}</div>
             ${t.telefono ? `<div class="turno-tel">📱 ${escHtml(t.telefono)}</div>` : '<div class="turno-tel" style="color:#cc6666">Sin teléfono</div>'}
+            ${t.responsable ? `<div class="turno-tel">👪 Responsable: ${escHtml(t.responsable)}</div>` : ""}
           </div>
           <div class="turno-actions">
             ${t.telefono
-              ? `<button class="btn-recordatorio" id="btnRec_${t.id}" onclick="enviarRecordatorio('${escHtml(t.id)}','${escHtml(t.telefono)}','${escHtml(t.nombre||"")}','${escHtml(t.hora)}','${escHtml(t.practica||"")}','${turnosFechaActual}')">Recordatorio</button>`
+              ? `<button class="btn-recordatorio" id="btnRec_${t.id}" onclick="enviarRecordatorio('${escHtml(t.id)}','${escHtml(t.telefono)}','${escHtml(t.nombre||"")}','${escHtml(t.hora)}','${escHtml(t.practica||"")}','${turnosFechaActual}','${encodeURIComponent(t.responsable||"")}')">Recordatorio</button>`
               : `<button class="btn-recordatorio" disabled title="Sin teléfono">Sin tel.</button>`
             }
             ${t.telefono ? `<button class="btn-del-turno" data-id="${encodeURIComponent(t.id)}" data-nombre="${encodeURIComponent(t.nombre || "")}" data-hora="${encodeURIComponent(t.hora || "")}" onclick="eliminarTurno(this)">Eliminar</button>` : ""}
@@ -2702,14 +2916,15 @@
     } catch { showToast("Error de conexión"); btn.disabled = false; btn.textContent = "Eliminar"; }
   }
 
-  async function enviarRecordatorio(id, telefono, nombre, hora, practica, fecha) {
+  async function enviarRecordatorio(id, telefono, nombre, hora, practica, fecha, responsable) {
+    responsable = decodeURIComponent(responsable || "");
     const btn = document.getElementById(`btnRec_${id}`);
     if (!btn) return;
     btn.disabled = true; btn.textContent = "Enviando...";
     try {
       const r = await fetch(`${API}/appointments/reminder`, {
         method: "POST", headers: { ...authH(), "Content-Type": "application/json" },
-        body: JSON.stringify({ telefono, nombre, hora, practica, fecha }),
+        body: JSON.stringify({ telefono, nombre, hora, practica, fecha, ...(responsable ? { responsable } : {}) }),
       }).then(x => x.json());
       if (r.ok) {
         btn.textContent = "✓ Enviado"; btn.style.background = "#2a3942";
