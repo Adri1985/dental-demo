@@ -1850,7 +1850,7 @@ const ADMIN_MIA_TOOLS = [
     input_schema: {
       type: "object",
       properties: {
-        nombre: { type: "string", description: "Nombre o apellido a buscar" }
+        nombre: { type: "string", description: "Nombre y/o apellido a buscar, tal como lo dijo el doctor (en cualquier orden: 'Cecilia Campetella' o 'Campetella Cecilia')" }
       },
       required: ["nombre"]
     }
@@ -1900,7 +1900,7 @@ ${catalogo}
 
 Cuando te pidan coordinar un turno para un paciente:
 1. Buscá al paciente con buscar_paciente
-2. Confirmá brevemente al doctor cuál es el paciente encontrado (nombre + teléfono)
+2. Si encontró una sola persona, confirmá brevemente al doctor cuál es (nombre + teléfono). Si encontró más de una, listáselas por nombre completo y preguntale cuál es antes de seguir (ej: "¿Qué Carolina querés: Carolina Pérez o Carolina Peres?"). Si no encontró a nadie con nombre y apellido, probá una vez con solo el apellido antes de decirle al doctor que no está.
 3. Consultá disponibilidad con ver_disponibilidad_rango, siempre con duracion_min = la duración de la práctica:
    - Elegí del catálogo de arriba la práctica que corresponda al motivo que dijo el doctor y usá su duración.
    - Si el doctor no mencionó ninguna práctica (por ejemplo "un turno lo antes posible"), usá la duración de "Control de rutina".
@@ -1969,14 +1969,19 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
       try {
         if (name === "buscar_paciente") {
           const [rows, fams] = await Promise.all([
-            db.searchPatients(input.nombre, consultorio_id),
-            db.searchFamiliares(input.nombre, consultorio_id).catch(() => []),
+            db.searchPatients(input.nombre, consultorio_id, { porPalabras: true }),
+            db.searchFamiliares(input.nombre, consultorio_id, { porPalabras: true }).catch(() => []),
           ]);
           const lineas = [
             ...rows.map(p => `• ${p.nombre} — tel: ${p.telefono}${p.obra_social ? " — " + p.obra_social : ""}`),
             ...fams.map(f => `• ${f.nombre} — grupo familiar de ${f.titular_nombre || f.telefono} — tel del titular: ${f.telefono}${f.obra_social ? " — " + f.obra_social : ""} — familiar_id: ${f.familiar_id}`),
           ];
-          result = lineas.length ? lineas.join("\n") : "No encontré ningún paciente con ese nombre.";
+          // Varias personas posibles: el doctor elige (nunca se elige una por las dudas)
+          const personas = new Set([...rows.map(p => "p" + p.telefono), ...fams.map(f => "f" + f.familiar_id)]);
+          const aviso = personas.size > 1
+            ? `\n\nHAY ${personas.size} PERSONAS QUE COINCIDEN${rows.length >= 8 || fams.length >= 12 ? " (y puede haber más)" : ""}. No elijas vos: listáselas al doctor por nombre completo y preguntale cuál es (ej: "¿Qué Carolina querés: Carolina Pérez o Carolina Peres?"). No sigas con la coordinación hasta que responda.`
+            : "";
+          result = lineas.length ? lineas.join("\n") + aviso : "No encontré ningún paciente con ese nombre.";
         }
         else if (name === "ver_disponibilidad_rango") {
           // Guardar el rango consultado para inyectarlo en preparar_mensaje_paciente

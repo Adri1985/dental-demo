@@ -598,7 +598,28 @@ async function setPatientPrimerTurno(telefono) {
   await pool.query("UPDATE patients SET primer_turno_realizado = true WHERE telefono = $1", [telefono]);
 }
 
-async function searchPatients(q, consultorio_id) {
+// Palabras de una búsqueda por nombre: "Campetella, Cecilia" → ["campetella", "cecilia"]
+function palabrasBusqueda(q) {
+  return String(q || "").split(/[\s,;]+/).map(w => w.trim()).filter(Boolean).slice(0, 6);
+}
+
+// opts.porPalabras: cada palabra tiene que aparecer en el nombre, en cualquier orden
+// ("campetella cecilia" encuentra "Cecilia Campetella"). Sin la opción: búsqueda de siempre.
+async function searchPatients(q, consultorio_id, opts = {}) {
+  const palabras = opts.porPalabras ? palabrasBusqueda(q) : [];
+  if (palabras.length > 1) {
+    if (!USE_DB) {
+      const norm = t => String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      return Object.values(store.patients)
+        .filter(p => (!consultorio_id || String(p.consultorio_id) === String(consultorio_id)) && palabras.every(w => norm(p.nombre).includes(norm(w))))
+        .slice(0, 8);
+    }
+    const conds = palabras.map((_, i) => `${"translate(lower(nombre), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou')"} LIKE ${"translate(lower($" + (i + 2) + "), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou')"}`).join(" AND ");
+    const { rows } = await pool.query(
+      `SELECT telefono, nombre, dni, obra_social FROM patients WHERE consultorio_id = $1 AND ${conds} ORDER BY nombre LIMIT 8`,
+      [consultorio_id || 1, ...palabras.map(w => `%${w}%`)]);
+    return rows;
+  }
   if (!USE_DB) {
     const term = q.toLowerCase();
     return Object.values(store.patients)
@@ -927,8 +948,20 @@ async function getGruposFamiliares(consultorio_id) {
 }
 
 // Búsqueda por nombre o DNI de personas a cargo (panel y Admin Mía), sin distinguir tildes. Una fila por titular.
-async function searchFamiliares(q, consultorio_id) {
+async function searchFamiliares(q, consultorio_id, opts = {}) {
   if (!USE_DB) return [];
+  const palabras = opts.porPalabras ? palabrasBusqueda(q) : [];
+  if (palabras.length > 1) {
+    const conds = palabras.map((_, i) => `translate(lower(f.nombre), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou') LIKE '%' || translate(lower($${i + 2}), 'áéíóúüñàèìòùâêîôû', 'aeiouunaeiouaeiou') || '%'`).join(" AND ");
+    const { rows } = await pool.query(
+      `SELECT f.id AS familiar_id, f.nombre, f.dni, f.obra_social, l.telefono_titular AS telefono, p.nombre AS titular_nombre
+       FROM familiar_titulares l
+       JOIN familiares f ON f.id = l.familiar_id
+       JOIN patients p ON p.telefono = l.telefono_titular
+       WHERE COALESCE(p.consultorio_id, 1) = $1 AND ${conds}
+       ORDER BY f.nombre, p.nombre LIMIT 12`, [consultorio_id, ...palabras]);
+    return rows;
+  }
   const { rows } = await pool.query(
     `SELECT f.id AS familiar_id, f.nombre, f.dni, f.obra_social, l.telefono_titular AS telefono, p.nombre AS titular_nombre
      FROM familiar_titulares l
