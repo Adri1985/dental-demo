@@ -10,7 +10,7 @@ const {
   checkAvailability, createAppointment, cancelAppointment,
   findPatientByIdentifier, getPatientAppointments, getAppointmentsByDay,
   getRegisteredPatientsInRange, createBlockEvent, getAvailableSlotsInRange, validarHorarioAtencion,
-  marcarACA, listarTurnosDeMia,
+  marcarACA, listarTurnosDeMia, horariosLibres,
 } = require("./calendar");
 const { google } = require("googleapis");
 const { getSystemPrompt, TOOLS, config } = require("./agent");
@@ -422,6 +422,79 @@ function inicioTurno(fecha_hora) {
 const turnosMostrados = new Map();
 const VENTANA_LISTA_TURNOS_MS = 30 * 60 * 1000;
 
+// ── Opciones de una coordinación del doctor ─────────────────────
+// Las opciones se guardan como texto ("• Mar 5/1 a las 10:30 | • Mar 5/1 a las 11:00", o agrupadas:
+// "Mar 5/1 a las 10:30, 11:00"). Se pasan a fechas para volver a verificarlas contra el calendario.
+const MESES_OPC = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
+const DIAS_OPC = ["Dom","Lun","Mar","Mié","Jue","Vie","Sáb"];
+function parsearOpciones(texto, referencia = new Date()) {
+  if (!texto) return [];
+  const ref = new Date(referencia);
+  const refAR = new Date((isNaN(ref) ? Date.now() : ref.getTime()) - 3 * 3600 * 1000);
+  const fechaRe = new RegExp(`(\\d{1,2})\\s*(?:\\/\\s*(\\d{1,2})(?:\\/(\\d{2,4}))?|de\\s+(${MESES_OPC.join("|")})(?:\\s+de\\s+(\\d{4}))?)`, "i");
+  const horaRe = /(\d{1,2})(?:[:.](\d{2})|\s*(?:hs|h)(?![a-záéíóúñ]))\s*(p\.?\s*m\.?|a\.?\s*m\.?)?/gi;
+  const out = [], vistos = new Set();
+  let fecha = null;
+  for (const seg of String(texto).split(/\s*(?:\||•|;|\n|\\n)\s*/)) {
+    let resto = seg;
+    const f = seg.match(fechaRe);
+    if (f && (f[2] || f[4])) {
+      const dia = parseInt(f[1]);
+      const mes = f[2] ? parseInt(f[2]) - 1 : MESES_OPC.indexOf(f[4].toLowerCase());
+      let anio = f[3] ? parseInt(f[3]) : (f[5] ? parseInt(f[5]) : refAR.getUTCFullYear());
+      if (anio < 100) anio += 2000;
+      // Sin año: es la próxima vez que cae esa fecha desde que se mandaron las opciones
+      if (!f[3] && !f[5] && Date.UTC(anio, mes, dia) < Date.UTC(refAR.getUTCFullYear(), refAR.getUTCMonth(), refAR.getUTCDate()) - 2 * 86400000) anio++;
+      if (dia >= 1 && dia <= 31 && mes >= 0 && mes <= 11) fecha = { anio, mes, dia };
+      resto = seg.replace(f[0], " ");
+    }
+    if (!fecha) continue;
+    for (const h of resto.matchAll(horaRe)) {
+      let hh = parseInt(h[1]); const mm = h[2] ? parseInt(h[2]) : 0;
+      if (h[3] && /^p/i.test(h[3]) && hh < 12) hh += 12;
+      if (hh > 23 || mm > 59) continue;
+      const ymd = `${fecha.anio}-${String(fecha.mes + 1).padStart(2, "0")}-${String(fecha.dia).padStart(2, "0")}`;
+      const hm = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+      const inicio = `${ymd}T${hm}:00-03:00`;
+      if (vistos.has(inicio)) continue;
+      vistos.add(inicio);
+      const dow = new Date(Date.UTC(fecha.anio, fecha.mes, fecha.dia)).getUTCDay();
+      out.push({ inicio, label: `${DIAS_OPC[dow]} ${fecha.dia}/${fecha.mes + 1} a las ${hm}` });
+    }
+  }
+  return out;
+}
+const textoOpciones = lista => lista.map(o => `• ${o.label}`).join(" | ");
+
+// Vuelve a verificar contra el calendario las opciones que se le mandaron al paciente.
+// Devuelve null si no se pudieron leer las opciones (en ese caso no se cambia nada).
+async function opcionesVigentes(pendingTask, creds, cfg = {}) {
+  const parsed = parsearOpciones(pendingTask?.opciones, pendingTask?.created_at || Date.now());
+  if (!parsed.length) return null;
+  const dur = parseInt(pendingTask.duracion_min) || 30;
+  const horarios = { manana_desde: cfg.horario_manana_desde, manana_hasta: cfg.horario_manana_hasta, tarde_desde: cfg.horario_tarde_desde, tarde_hasta: cfg.horario_tarde_hasta };
+  const futuras = parsed.filter(o => new Date(o.inicio) > new Date() && !validarHorarioAtencion(o.inicio, dur, horarios));
+  const libresSet = new Set(await horariosLibres({ inicios: futuras.map(o => o.inicio), duracion_minutos: dur, creds }));
+  const libres = futuras.filter(o => libresSet.has(o.inicio));
+  const noDisponibles = parsed.filter(o => !libresSet.has(o.inicio));
+  return { libres, noDisponibles, texto: textoOpciones(libres) };
+}
+
+// Opciones nuevas dentro del rango fijo del doctor (desde hoy si el rango ya empezó)
+async function opcionesNuevasEnRango(pendingTask, creds, cfg = {}) {
+  if (!pendingTask?.fecha_desde || !pendingTask?.fecha_hasta) return null;
+  const hoy = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
+  const desde = pendingTask.fecha_desde > hoy ? pendingTask.fecha_desde : hoy;
+  if (desde > pendingTask.fecha_hasta) return [];
+  const horarios = { manana_desde: cfg.horario_manana_desde, manana_hasta: cfg.horario_manana_hasta, tarde_desde: cfg.horario_tarde_desde, tarde_hasta: cfg.horario_tarde_hasta };
+  const slots = await getAvailableSlotsInRange({ fecha_desde: desde, fecha_hasta: pendingTask.fecha_hasta, duracion_min: parseInt(pendingTask.duracion_min) || 30, max_slots: 6, horarios, creds });
+  return (slots || []).map(sl => {
+    const d = new Date(new Date(sl.inicio).getTime() - 3 * 3600 * 1000);
+    const hm = `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+    return { inicio: sl.inicio, label: `${DIAS_OPC[d.getUTCDay()]} ${d.getUTCDate()}/${d.getUTCMonth() + 1} a las ${hm}` };
+  });
+}
+
 async function executeTool(name, input, telefono, cfg = {}, perfil = null, consultorio_id = DEFAULT_CONSULTORIO_ID, opts = {}) {
   const creds = credsCalendar(perfil);
   console.log(`[tool] ${name}`, JSON.stringify(input, null, 2));
@@ -438,7 +511,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       if (ap.aparte) {
         turnoAparte = true;
         console.log(`[agent] ${name} — ${telefono}: pedido aparte de la coordinación, para ${ap.familiar ? ap.familiar.nombre : "el titular"}`);
-        opts = { ...opts, coordinacionDoctor: false, familiarCoordinacion: null, duracionCoordinacion: null, expandir: true };
+        opts = { ...opts, coordinacionDoctor: false, familiarCoordinacion: null, duracionCoordinacion: null, expandir: true, pendingTask: null };
       }
     }
     if (!opts.coordinacionDoctor) {
@@ -609,6 +682,36 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
           ? `El turno quedó a nombre de ${aNombre}, del grupo familiar de ${titularNombre || "quien escribe"}. Confirmale a quien te escribe que el turno es para ${aNombre}.`
           : `El turno quedó a nombre de ${aNombre}, la persona que te escribe. Confirmáselo a ella, no a otra persona.`;
         return { ...resultado, ...reemplazo, a_nombre_de: aNombre, es_familiar: !!familiarDestino, nota };
+      }
+      if (resultado?.ok === false && !resultado.conflicto_propio && opts.coordinacionDoctor && opts.pendingTask) {
+        // Coordinación del doctor: las opciones enviadas pueden haberse ocupado después de mandarlas.
+        // Se vuelven a verificar y se le dan al agente solo las que siguen libres (nunca la lista vieja).
+        try {
+          const pt = opts.pendingTask;
+          const vig = await opcionesVigentes(pt, creds, cfg);
+          if (vig && vig.libres.length) {
+            console.log(`[agent] coordinación ${pt.id} — ${input.fecha_hora} ocupado; siguen libres ${vig.libres.length} de las opciones enviadas: ${vig.texto}`);
+            return { ...resultado, opciones_que_siguen_libres: vig.texto, error: `Ese horario ya no está disponible. De las opciones que le habías enviado al paciente, las ÚNICAS que siguen libres son: ${vig.texto}. Decile que ese horario ya no está disponible y ofrecele solo estas. No repitas las otras opciones de la lista original: ya no están libres. No le digas que otro lo tomó.` };
+          }
+          // Opciones ilegibles (vig null): no se puede saber cuáles siguen libres → comportamiento anterior
+          const nuevas = vig ? await opcionesNuevasEnRango(pt, creds, cfg) : null;
+          if (nuevas && nuevas.length) {
+            const texto = textoOpciones(nuevas);
+            await db.updatePendingTaskOpciones(pt.id, texto).catch(e => console.error("[pending_task] error guardando opciones:", e.message));
+            console.log(`[agent] coordinación ${pt.id} — ninguna opción enviada sigue libre; nuevas en el rango: ${texto}`);
+            return { ...resultado, opciones_nuevas: texto, error: `Ese horario ya no está disponible y ninguna de las opciones que le habías enviado sigue libre. Estas son las opciones libres dentro de las fechas que indicó el doctor: ${texto}. Decile que esos horarios ya no están disponibles y ofrecele estas. No le digas que otro los tomó.` };
+          }
+          if (nuevas) {
+            console.log(`[agent] coordinación ${pt.id} — no queda lugar en el rango del doctor`);
+            return { ...resultado, error: "Ese horario ya no está disponible y no queda ningún horario libre en las fechas que indicó el doctor. Usá notificar_doctor_rechazo en este mismo mensaje y decile al paciente que le vas a consultar al doctor por otra fecha. No le ofrezcas otros horarios." };
+          }
+          if (vig) {
+            // Sin rango fijo: se puede buscar libremente
+            return { ...resultado, error: resultado.error + " Ninguna de las opciones que le habías enviado sigue libre: no las repitas. Buscá otro horario con check_availability y ofrecé solo lo que devuelva. No le digas al paciente que otro lo tomó." };
+          }
+        } catch (e) {
+          console.error("[agent] error reverificando opciones de la coordinación:", e.message);
+        }
       }
       if (resultado?.ok === false) {
         const guia = resultado.conflicto_propio
@@ -812,6 +915,13 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
     coordinacionDoctor: !!pendingTask,
     familiares: await db.getFamiliares(telefono).catch(() => []),
   });
+  // Las opciones enviadas se vuelven a verificar contra el calendario: pudieron ocuparse después de mandarlas
+  const vigentes = pendingTask?.opciones
+    ? await opcionesVigentes(pendingTask, credsCalendar(perfil), cfg).catch(e => { console.error("[agent] error verificando opciones de la coordinación:", e.message); return null; })
+    : null;
+  if (vigentes && vigentes.noDisponibles.length) {
+    console.log(`[agent] coordinación ${pendingTask.id} — opciones que ya no están libres: ${textoOpciones(vigentes.noDisponibles)} | siguen libres: ${vigentes.texto || "ninguna"}`);
+  }
   const pendingCtx = (() => {
     if (!pendingTask) return "";
     const motivo = pendingTask.motivo || "práctica pendiente";
@@ -820,19 +930,26 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
       ? ` dentro del rango ${pendingTask.fecha_desde || ""}–${pendingTask.fecha_hasta || ""}`
       : "";
 
-    const instrRango = tieneRango
+    const sinOpcionesLibres = !!vigentes && !vigentes.libres.length;
+    const instrRango = tieneRango && sinOpcionesLibres
+      ? `RANGO FIJO ESPECIFICADO POR EL DOCTOR: el turno debe ser entre el ${pendingTask.fecha_desde || ""} y el ${pendingTask.fecha_hasta || ""}. PROHIBIDO ofrecer o buscar turnos fuera de esas fechas. Como ninguna de las opciones enviadas sigue libre, buscá con check_availability SOLO dentro de esas fechas y ofrecé lo que devuelva. Si no hay nada libre en esas fechas, o el paciente no puede en ninguna, usá notificar_doctor_rechazo.`
+      : tieneRango
       ? `RANGO FIJO ESPECIFICADO POR EL DOCTOR: el doctor indicó explícitamente que el turno debe ser entre el ${pendingTask.fecha_desde || ""} y el ${pendingTask.fecha_hasta || ""}. PROHIBIDO ofrecer o buscar turnos fuera de esas fechas. Si el paciente dice que necesita antes, después o en otro momento, respondé EXACTAMENTE: "Las opciones que tengo disponibles son las que te mandé. ¿Alguna te queda bien?" NO llames a check_availability bajo ninguna circunstancia. Si ninguna fecha le sirve, usá notificar_doctor_rechazo.`
       : `Si el paciente pide fechas diferentes, podés usar check_availability para buscar otras opciones y ofrecérselas. Si no hay lugar en el rango pedido, el sistema sigue buscando solo hasta 365 días.`;
 
     const opcionesEnviadas = (pendingTask.opciones
-      ? `\nOPCIONES QUE YA LE ENVIASTE AL PACIENTE: ${pendingTask.opciones}`
+      ? `\nOPCIONES QUE YA LE ENVIASTE AL PACIENTE: ${pendingTask.opciones}` + (vigentes && vigentes.noDisponibles.length
+        ? (vigentes.libres.length
+          ? `\nATENCIÓN: después de enviarlas se ocuparon algunas. Ya NO están disponibles: ${textoOpciones(vigentes.noDisponibles)}. Las ÚNICAS que siguen libres son: ${vigentes.texto}. Cuando hables de las opciones, mencioná solo las que siguen libres. Si el paciente elige una que ya no está, decile que ese horario ya no está disponible y ofrecele las que siguen libres.`
+          : `\nATENCIÓN: ninguna de esas opciones sigue libre (se ocuparon después de enviarlas). No las ofrezcas ni las repitas.`)
+        : "")
       : "") + (pendingTask.duracion_definida
       ? `\nDURACIÓN DEL TURNO: ${pendingTask.duracion_min} minutos (la de la práctica que pidió el doctor). Usá esa duración al buscar y al agendar.`
       : "");
 
     const importanteCtx = tieneRango
-      ? `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones, repetíselas exactamente como las ves arriba. Solo son válidas esas opciones — no ofrezcas ni busques otras. Si el paciente no puede en ninguna, usá notificar_doctor_rechazo y decile: "Perfecto, dejame consultarle al doctor si podemos hacerlo en otra fecha. ¡Gracias por avisarme!"`
-      : `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones iniciales, repetíselas exactamente como las ves arriba. Si el paciente pide otra fecha u horario diferente, buscá con check_availability y ofrece nuevas opciones (igual que en el flujo normal). Si el paciente confirma una fecha, agendá el turno normalmente. Si después de ofrecerle alternativas igual no puede en ninguna, usá notificar_doctor_rechazo. Nunca le digas que vas a avisar al doctor sin llamar a esa herramienta en el mismo mensaje.`;
+      ? `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones, repetí las que siguen disponibles según lo de arriba (nunca una que figure como no disponible). Solo son válidas esas opciones${sinOpcionesLibres ? " o las que encuentres con check_availability dentro de las fechas del doctor" : " — no ofrezcas ni busques otras"}. Si el paciente no puede en ninguna, usá notificar_doctor_rechazo y decile: "Perfecto, dejame consultarle al doctor si podemos hacerlo en otra fecha. ¡Gracias por avisarme!"`
+      : `IMPORTANTE: Si el paciente pregunta cuáles eran las opciones iniciales, repetí las que siguen disponibles según lo de arriba (nunca una que figure como no disponible). Si el paciente pide otra fecha u horario diferente, buscá con check_availability y ofrece nuevas opciones (igual que en el flujo normal). Si el paciente confirma una fecha, agendá el turno normalmente. Si después de ofrecerle alternativas igual no puede en ninguna, usá notificar_doctor_rechazo. Nunca le digas que vas a avisar al doctor sin llamar a esa herramienta en el mismo mensaje.`;
 
     const paraFamiliar = (familiarCoordinacion
       ? `\nEL TURNO ES PARA ${familiarCoordinacion.nombre}, del grupo familiar de quien te escribe (no para el titular). Usá "${familiarCoordinacion.nombre}" en para_quien y al confirmar decí que el turno es para ${familiarCoordinacion.nombre}.`
@@ -905,6 +1022,7 @@ ${importanteCtx}`;
         const resultado = await executeTool(block.name, block.input, telefono, cfg, perfil, consultorio_id, {
           expandir: !(pendingTask?.fecha_desde && pendingTask?.fecha_hasta),
           coordinacionDoctor: !!pendingTask,
+          pendingTask,
           familiarCoordinacion,
           pideParaSiMismo,
           // Solo coordinaciones nuevas: en las viejas la duración quedó fija en 30 y no es confiable

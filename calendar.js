@@ -624,7 +624,30 @@ async function listarTurnosDeMia({ creds, dias = 180 }) {
     }));
 }
 
+// Dados varios inicios (ISO), devuelve los que siguen libres en el calendario para esa duración.
+// Misma regla que createAppointment: los eventos "Disponible" (transparent) no ocupan el horario.
+async function horariosLibres({ inicios, duracion_minutos = 30, creds }) {
+  const lista = (inicios || []).map(i => new Date(i)).filter(d => !isNaN(d));
+  if (!lista.length) return [];
+  const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
+  const calendar = google.calendar({ version: "v3", auth: getAuthClient(sa) });
+  const dur = (parseInt(duracion_minutos) || 30) * 60000;
+  const min = new Date(Math.min(...lista.map(d => d.getTime())));
+  const max = new Date(Math.max(...lista.map(d => d.getTime())) + dur);
+  const { data } = await calendar.events.list({
+    calendarId: CALENDAR_ID, timeMin: min.toISOString(), timeMax: max.toISOString(), singleEvents: true,
+  });
+  const eventos = (data.items || []).filter(ev => ev.transparency !== "transparent");
+  return (inicios || []).filter(i => {
+    const s = new Date(i);
+    if (isNaN(s)) return false;
+    const e = new Date(s.getTime() + dur);
+    return !eventos.some(ev => s < new Date(ev.end.dateTime || ev.end.date) && e > new Date(ev.start.dateTime || ev.start.date));
+  });
+}
+
 module.exports = {
+  horariosLibres,
   marcarACA,
   listarTurnosDeMia,
   checkAvailability,

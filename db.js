@@ -654,6 +654,15 @@ async function updatePendingTaskStatus(id, status) {
   return rows[0] || null;
 }
 
+async function updatePendingTaskOpciones(id, opciones) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    "UPDATE pending_tasks SET opciones = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
+    [opciones, id]
+  );
+  return rows[0] || null;
+}
+
 async function getPendingTasksNeedingReview(consultorio_id = 1) {
   if (!USE_DB) return [];
   const { rows } = await pool.query(
@@ -1431,7 +1440,7 @@ async function deleteProfile(id) {
 module.exports = {
   initDB,
   // pending tasks
-  createPendingTask, getPendingTask, updatePendingTaskStatus, getPendingTasksNeedingReview,
+  createPendingTask, getPendingTask, updatePendingTaskStatus, updatePendingTaskOpciones, getPendingTasksNeedingReview,
   // historial del equipo con Mía
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos
