@@ -466,6 +466,48 @@ function parsearOpciones(texto, referencia = new Date()) {
 }
 const textoOpciones = lista => lista.map(o => `• ${o.label}`).join(" | ");
 
+const NOTA_ORDEN_SLOTS = "Los horarios están en orden cronológico: el primero es el más próximo. Si ofrecés varias fechas, nombralas de la más próxima a la más lejana. Nunca digas 'antes', 'más pronto' o 'más temprano' para una fecha que viene después de otra que ya nombraste.";
+
+// ── Comparaciones de fechas en la respuesta ─────────────────────
+// Detecta "si preferís antes, tengo el jueves 7/1" cuando la fecha anterior mencionada era el 5/1.
+function fechasMencionadas(texto, referencia = new Date()) {
+  const refAR = new Date(new Date(referencia).getTime() - 3 * 3600 * 1000);
+  const hoy = Date.UTC(refAR.getUTCFullYear(), refAR.getUTCMonth(), refAR.getUTCDate());
+  const re = new RegExp(`(\\d{1,2})\\s*(?:\\/\\s*(\\d{1,2})(?:\\/(\\d{2,4}))?(?![\\d:])|de\\s+(${MESES_OPC.join("|")})(?![a-záéíóúñ])(?:\\s+(?:de|del)\\s+(\\d{4}))?)`, "gi");
+  const out = [];
+  for (const m of String(texto).matchAll(re)) {
+    const dia = parseInt(m[1]);
+    const mes = m[2] ? parseInt(m[2]) - 1 : MESES_OPC.indexOf(m[4].toLowerCase());
+    if (dia < 1 || dia > 31 || mes < 0 || mes > 11) continue;
+    let anio = m[3] ? parseInt(m[3]) : (m[5] ? parseInt(m[5]) : refAR.getUTCFullYear());
+    if (anio < 100) anio += 2000;
+    if (!m[3] && !m[5] && Date.UTC(anio, mes, dia) < hoy - 2 * 86400000) anio++;
+    out.push({ pos: m.index, fin: m.index + m[0].length, ts: Date.UTC(anio, mes, dia), txt: m[0] });
+  }
+  return out;
+}
+const ANTES_FECHA_RE = /(?<![a-záéíóúñ])(antes|m[aá]s\s+temprano|m[aá]s\s+pronto|anteriores?)(?![a-záéíóúñ])/gi;
+const DESPUES_FECHA_RE = /(?<![a-záéíóúñ])(despu[eé]s|m[aá]s\s+adelante|posteriores?)(?![a-záéíóúñ])/gi;
+// Devuelve la descripción del error, o null si las comparaciones entre fechas son coherentes
+function comparacionFechasErronea(texto, referencia = new Date()) {
+  const fechas = fechasMencionadas(texto, referencia);
+  if (fechas.length < 2) return null;
+  const revisar = (re, mal) => {
+    for (const m of String(texto).matchAll(re)) {
+      // "10 minutos antes", "24 hs antes": no comparan fechas
+      if (/\d+\s*(minutos?|min|horas?|hs|h|d[ií]as?|semanas?)\s*$/i.test(String(texto).slice(Math.max(0, m.index - 20), m.index))) continue;
+      const previa = fechas.filter(f => f.fin <= m.index).pop();
+      // La fecha comparada tiene que estar en la misma oración que la palabra
+      const siguiente = fechas.find(f => f.pos >= m.index + m[0].length && !/[.!?\n]/.test(String(texto).slice(m.index, f.pos)));
+      if (previa && siguiente && previa.ts !== siguiente.ts && mal(siguiente.ts, previa.ts)) {
+        return `dijiste "${m[0]}" para el ${siguiente.txt}, pero el ${siguiente.txt} es ${siguiente.ts > previa.ts ? "DESPUÉS" : "ANTES"} del ${previa.txt}`;
+      }
+    }
+    return null;
+  };
+  return revisar(ANTES_FECHA_RE, (sig, prev) => sig > prev) || revisar(DESPUES_FECHA_RE, (sig, prev) => sig < prev);
+}
+
 // Vuelve a verificar contra el calendario las opciones que se le mandaron al paciente.
 // Devuelve null si no se pudieron leer las opciones (en ese caso no se cambia nada).
 async function opcionesVigentes(pendingTask, creds, cfg = {}) {
@@ -571,6 +613,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
           // Si no hay exactos, el agente DEBE decir "no hay a las HH:MM, pero tengo:" antes de listar estos
           slots_alternativos,
           sin_horario_exacto: slots_en_horario.length === 0,
+          orden: NOTA_ORDEN_SLOTS,
         };
       }
 
@@ -599,7 +642,7 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
       if (slots.length === 0) {
         return { disponible: false, mensaje: "No encontré turnos libres en ese período." };
       }
-      return { disponible: true, slots };
+      return { disponible: true, slots, orden: NOTA_ORDEN_SLOTS };
     }
     case "create_appointment": {
       // El turno siempre es para quien escribe: los datos salen de su ficha, nunca del modelo.
@@ -970,6 +1013,7 @@ ${importanteCtx}`;
 
   // Qué pasó realmente en este mensaje: se usa para no confirmar turnos que no existen
   let intentosAgendar = 0, turnosCreados = 0, consultoTurnos = false, buscoDisponibilidad = false, registroFamiliar = false;
+  let ultimosSlots = [], fechasMal = null; // horarios de la última búsqueda (para corregir comparaciones de fechas)
   // Cancelaciones de este mensaje: las que fallaron (event_id → error) y las que se hicieron
   const cancelFallidas = new Map(), canceladas = [];
   // Turnos creados en este mensaje y a nombre de quién (para que la confirmación nombre a la persona correcta)
@@ -1037,7 +1081,11 @@ ${importanteCtx}`;
           else { cancelFallidas.delete(block.input.event_id); canceladas.push(resultado?.paciente ? `el turno de ${resultado.paciente} del ${resultado.turno_cancelado}` : `el turno del ${resultado?.turno_cancelado}`); }
         }
         if (block.name === "get_patient_appointments") consultoTurnos = true;
-        if (block.name === "check_availability") buscoDisponibilidad = true;
+        if (block.name === "check_availability") {
+          buscoDisponibilidad = true;
+          const ss = resultado?.slots || [...(resultado?.slots_en_horario || []), ...(resultado?.slots_alternativos || [])];
+          if (ss.length) ultimosSlots = [...ss].sort((a, b) => new Date(a.inicio) - new Date(b.inicio));
+        }
         if (block.name === "agregar_familiar") registroFamiliar = true;
         return { type: "tool_result", tool_use_id: block.id, content: JSON.stringify(resultado) };
       })
@@ -1132,7 +1180,30 @@ ${importanteCtx}`;
     console.log(`[agent] (reintento) stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
     continue;
   }
+
+  // Compara fechas al revés ("si preferís antes, el jueves 7" cuando lo anterior era el martes 5): se reescribe
+  fechasMal = turnoFalso || cancelacionFalsa || faltaNombre.length ? null : comparacionFechasErronea(finalText);
+  if (fechasMal && ronda === 0) {
+    console.warn(`[agent] comparación de fechas errónea (${fechasMal}) — se le pide corregir | ${telefono}: "${finalText.slice(0, 200)}"`);
+    idxReintento = claudeHistory.length;
+    claudeHistory.push({ role: "assistant", content: response.content });
+    claudeHistory.push({ role: "user", content: `[sistema, el paciente no ve este mensaje] Tu respuesta tiene un error con las fechas: ${fechasMal}. Reescribila nombrando las opciones en orden cronológico (de la más próxima a la más lejana) y sin decir "antes", "más pronto" ni "después" entre fechas. Mantené los mismos horarios.` });
+    response = await anthropic.messages.create({
+      model: claudeModel, max_tokens: 1024,
+      system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
+      tools: TOOLS, tool_choice: { type: "none" }, messages: claudeHistory,
+    });
+    continue;
+  }
   break;
+  }
+  // Si después del reintento sigue comparando mal las fechas, se manda la lista de horarios en orden
+  if (fechasMal) {
+    console.error(`[agent] comparación de fechas errónea tras reintento (${fechasMal}) — ${telefono}`);
+    if (ultimosSlots.length) {
+      finalText = `Estos son los horarios disponibles, del más próximo al más lejano:\n${ultimosSlots.slice(0, 6).map(sl => `• ${sl.label}`).join("\n")}\n\n¿Cuál te queda bien?`;
+      reescrito = true;
+    }
   }
   // El reintento es interno: se sacan del historial la confirmación falsa y el aviso del sistema
   if (idxReintento >= 0) claudeHistory.splice(idxReintento, 2);
