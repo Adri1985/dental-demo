@@ -224,6 +224,30 @@
     .nav-action-btn:hover { border-color: #8696a0; color: #e9edef; }
     .nav-action-btn.danger { color: #ff6b6b; border-color: #3a4952; }
     .nav-action-btn.danger:hover { border-color: #ff6b6b; }
+    /* ── Vista Inicio (tablero) ── */
+    .dash-grid { display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: minmax(260px, 1fr); gap: 16px; padding: 20px 24px 84px; overflow-y: auto; flex: 1; }
+    .dash-card { background: #111b21; border: 1px solid #2a3942; border-radius: 12px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+    .dash-card-head { padding: 12px 16px; border-bottom: 1px solid #2a3942; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .dash-card-title { font-size: 14px; font-weight: 700; color: #e9edef; flex: 1; min-width: 150px; }
+    .dash-card-sub { font-size: 12px; color: #8696a0; width: 100%; }
+    .dash-card-body { flex: 1; overflow-y: auto; min-height: 0; }
+    .dash-card-foot { padding: 8px 16px; border-top: 1px solid #2a3942; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+    .dash-row { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid #1f2c34; font-size: 13px; }
+    .dash-row.pasado { opacity: .5; }
+    .dash-row.proximo { background: #0f2a22; border-left: 3px solid #00a884; padding-left: 13px; }
+    .dash-hora { font-weight: 700; color: #e9edef; min-width: 44px; }
+    .dash-nombre { flex: 1; min-width: 0; color: #e9edef; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dash-nombre small { color: #8696a0; font-size: 11px; }
+    .dash-badge { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .dash-link { background: none; border: none; color: #00a884; font-size: 12px; font-weight: 600; cursor: pointer; padding: 4px 0; }
+    .dash-link:hover { text-decoration: underline; }
+    .dash-btn { background: #2a3942; border: none; color: #e9edef; border-radius: 14px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .dash-btn:hover { background: #3a4952; }
+    .dash-btn.verde { background: #00a884; color: #fff; }
+    .dash-btn.verde:hover { background: #00c99d; }
+    .dash-btn:disabled { background: #2a3942; color: #8696a0; cursor: default; }
+    .dash-vacio { text-align: center; color: #8696a0; padding: 40px 16px; font-size: 13px; }
+    .dash-count { background: #ef4444; color: #fff; border-radius: 10px; padding: 1px 8px; font-size: 11px; font-weight: 700; }
     .fab { position: fixed; bottom: 24px; right: 24px; background: #00a884; color: white; border: none; border-radius: 50px; padding: 14px 20px; font-size: 14px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 16px rgba(0,0,0,0.4); z-index: 50; }
     .fab:hover { background: #00c99d; }
     @media (max-width: 640px) {
@@ -260,6 +284,12 @@
       /* Turnos panel full screen en mobile */
       .turnos-panel { position: absolute; inset: 0; top: 57px; z-index: 10; padding: 0; }
       .turno-card { flex-direction: column; align-items: flex-start; gap: 8px; }
+      .dash-grid { grid-template-columns: 1fr; grid-auto-rows: max-content; padding: 12px 12px 84px; gap: 12px; }
+      .dash-grid { align-content: start; }
+      .dash-card { min-height: auto; flex-shrink: 0; }
+      .dash-card-body { flex: none; max-height: 340px; }
+      .dash-row { flex-wrap: wrap; }
+      .dash-row .dash-nombre { white-space: normal; flex-basis: 60%; }
 
       /* Botones generales */
       .btn { font-size: 11px; padding: 5px 10px; }
@@ -287,7 +317,8 @@
   </div>
   <div class="header-right">
     <div class="live-badge">EN VIVO</div>
-    <button class="nav-view-btn active" id="btnViewChats" onclick="setView('chats')">💬 Chats</button>
+    <button class="nav-view-btn active" id="btnViewInicio" onclick="setView('inicio')">🏠 Inicio</button>
+    <button class="nav-view-btn" id="btnViewChats" onclick="setView('chats')">💬 Chats</button>
     <button class="nav-view-btn" id="btnViewTurnos" onclick="setView('turnos')">📅 Turnos</button>
     <button class="nav-view-btn" id="btnViewPacientes" onclick="setView('pacientes')">👤 Pacientes</button>
     <button class="nav-view-btn" id="btnViewCoord" onclick="setView('coordinaciones')">🗂 Coordinaciones</button>
@@ -299,6 +330,7 @@
     <button class="menu-btn" onclick="toggleMenu()">⋮</button>
   </div>
   <div class="dropdown-menu" id="dropdownMenu">
+    <button class="dropdown-item" onclick="closeMenu();setView('inicio')">🏠 Inicio</button>
     <button class="dropdown-item" onclick="closeMenu();setView('chats')">💬 Chats</button>
     <button class="dropdown-item" onclick="closeMenu();setView('turnos')">📅 Turnos del día</button>
     <button class="dropdown-item" onclick="closeMenu();setView('pacientes')">👤 Pacientes</button>
@@ -329,6 +361,47 @@
   </div>
 
   <!-- Vista Turnos del día -->
+  <!-- Vista Inicio: tablero con lo importante del día -->
+  <div class="turnos-panel" id="inicioPanel">
+    <div class="dash-grid">
+      <div class="dash-card">
+        <div class="dash-card-head">
+          <div class="dash-card-title" id="dashHoyTitulo">📅 Turnos de hoy</div>
+          <div class="dash-card-sub" id="dashHoyResumen"></div>
+        </div>
+        <div class="dash-card-body" id="dashHoy"><div class="dash-vacio">Cargando...</div></div>
+        <div class="dash-card-foot"><button class="dash-link" onclick="setView('turnos')">Ver agenda →</button></div>
+      </div>
+      <div class="dash-card">
+        <div class="dash-card-head">
+          <div class="dash-card-title">⚠️ Requiere tu atención <span class="dash-count" id="dashAtencionCount" style="display:none"></span></div>
+          <div class="dash-card-sub">Alertas, chats esperando intervención y coordinaciones donde Mía te consulta</div>
+        </div>
+        <div class="dash-card-body" id="dashAtencion"><div class="dash-vacio">Cargando...</div></div>
+        <div class="dash-card-foot"><button class="dash-link" onclick="setView('chats')">Ir a los chats →</button></div>
+      </div>
+      <div class="dash-card">
+        <div class="dash-card-head">
+          <div class="dash-card-title" id="dashRecTitulo">🔔 Recordatorios</div>
+          <div class="dash-card-sub" id="dashRecResumen"></div>
+        </div>
+        <div class="dash-card-body" id="dashRec"><div class="dash-vacio">Cargando...</div></div>
+        <div class="dash-card-foot">
+          <button class="dash-btn verde" id="dashBtnEnviarTodos" onclick="dashEnviarTodos()" disabled>Enviar todos los pendientes</button>
+          <button class="dash-link" onclick="setView('notificaciones')">Ver notificaciones →</button>
+        </div>
+      </div>
+      <div class="dash-card">
+        <div class="dash-card-head">
+          <div class="dash-card-title">📰 Novedades de hoy</div>
+          <div class="dash-card-sub">Confirmaciones, cancelaciones y turnos nuevos</div>
+        </div>
+        <div class="dash-card-body" id="dashNov"><div class="dash-vacio">Cargando...</div></div>
+        <div class="dash-card-foot"><button class="dash-link" onclick="setView('notificaciones')">Ver notificaciones →</button></div>
+      </div>
+    </div>
+  </div>
+
   <div class="turnos-panel" id="turnosPanel">
     <div class="turnos-toolbar">
       <button class="turnos-fecha-btn active" id="tbHoy" onclick="seleccionarFechaTurnos('hoy')">Hoy</button>
@@ -2508,7 +2581,8 @@
     const esCoord     = vista === "coordinaciones";
     const esNotif     = vista === "notificaciones";
     const esGrupos    = vista === "grupos";
-    const esChats     = !esTurnos && !esPacientes && !esCoord && !esNotif && !esGrupos;
+    const esInicio    = vista === "inicio";
+    const esChats     = !esTurnos && !esPacientes && !esCoord && !esNotif && !esGrupos && !esInicio;
     document.getElementById("sidebar").style.display        = esChats ? "" : "none";
     document.getElementById("convoPanel").style.display     = esChats ? "" : "none";
     document.getElementById("turnosPanel").classList.toggle("visible", esTurnos);
@@ -2516,6 +2590,8 @@
     document.getElementById("coordPanel").classList.toggle("visible", esCoord);
     document.getElementById("notifPanel").classList.toggle("visible", esNotif);
     document.getElementById("gruposPanel").classList.toggle("visible", esGrupos);
+    document.getElementById("inicioPanel").classList.toggle("visible", esInicio);
+    document.getElementById("btnViewInicio").classList.toggle("active", esInicio);
     document.getElementById("btnViewGrupos").classList.toggle("active", esGrupos);
     document.getElementById("btnViewNotif").classList.toggle("active", esNotif);
     document.getElementById("btnViewChats").classList.toggle("active", esChats);
@@ -2527,6 +2603,7 @@
     if (esCoord)     cargarCoordinaciones();
     if (esNotif)     { cargarRecordatorios(); cargarNovedades(); }
     if (esGrupos)    cargarGrupos();
+    if (esInicio)    cargarInicio();
   }
 
   // ─── GRUPOS FAMILIARES ───────────────────────────────────────
@@ -3043,6 +3120,172 @@
     } catch(e) { alert("Error al crear el bloqueo."); }
     finally { btn.disabled = false; btn.textContent = "Bloquear y notificar"; }
   }
+
+  // ─── INICIO (tablero) ─────────────────────────────────────────
+  // Solo lee datos (mismos endpoints que Turnos, Notificaciones y Chats); el único envío es el de recordatorios,
+  // que usa el mismo endpoint que Notificaciones.
+  let _dashRec = null;
+  let _dashCargando = false;
+  const _dashGet = async url => {
+    const r = await fetch(`${API}${url}`, { headers: authH() });
+    if (r.status === 401) { logout(); throw new Error("sesión vencida"); }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Error ${r.status}`);
+    return r.json();
+  };
+  const _dashErr = e => `<div class="dash-vacio" style="color:#ff8080">No se pudo cargar: ${escHtml(String(e.message || e))}</div>`;
+  const _dashBadge = (est) => est ? `<span class="dash-badge" style="background:${est.bg};color:${est.fg}">${est.txt}</span>` : "";
+
+  async function cargarInicio() {
+    if (_dashCargando) return;
+    _dashCargando = true;
+    try {
+      await Promise.all([dashTurnosHoy(), dashRecordatorios(), dashNovedades(), dashAtencion()]);
+    } finally { _dashCargando = false; }
+  }
+
+  async function dashTurnosHoy() {
+    const cont = document.getElementById("dashHoy");
+    const hoy = fechaHoy();
+    document.getElementById("dashHoyTitulo").textContent = "📅 " + formatFechaLabel(hoy);
+    try {
+      const [turnos, rec] = await Promise.all([
+        _dashGet(`/appointments/day?fecha=${hoy}`),
+        _dashGet(`/admin/recordatorios?fecha=${hoy}`).catch(() => null),
+      ]);
+      const estados = {};
+      (rec?.turnos || []).forEach(t => { estados[t.event_id] = t.estado_recordatorio; });
+      const pacientes = turnos.filter(t => !t.todo_el_dia && t.telefono);
+      const conf = pacientes.filter(t => estados[t.id] === "confirmado").length;
+      const aca  = pacientes.filter(t => t.aca || estados[t.id] === "aca").length;
+      document.getElementById("dashHoyResumen").textContent = pacientes.length
+        ? `${pacientes.length} turno${pacientes.length !== 1 ? "s" : ""} · ${conf} confirmado${conf !== 1 ? "s" : ""}${aca ? ` · ${aca} avisó que no viene` : ""}`
+        : "";
+      if (!turnos.length) { cont.innerHTML = '<div class="dash-vacio">No hay turnos hoy.</div>'; return; }
+      const ahora = Date.now();
+      const proximo = turnos.find(t => !t.todo_el_dia && t.inicio && new Date(t.inicio).getTime() > ahora && !t.aca);
+      cont.innerHTML = turnos.map(t => {
+        const est = t.aca ? REC_ESTADOS.aca : (t.telefono ? REC_ESTADOS[estados[t.id]] : null);
+        const pasado = !t.todo_el_dia && t.inicio && new Date(t.inicio).getTime() <= ahora;
+        const cls = t === proximo ? "proximo" : (pasado ? "pasado" : "");
+        return `<div class="dash-row ${cls}">
+          <div class="dash-hora">${t.todo_el_dia ? "Todo el día" : escHtml(t.inicio ? horaAR(t.inicio) : (t.hora || ""))}</div>
+          <div class="dash-nombre">${escHtml(t.nombre || "Sin nombre")}${t.practica ? ` <small>· ${escHtml(t.practica)}</small>` : ""}${t === proximo ? ' <small style="color:#00a884">· próximo</small>' : ""}</div>
+          ${_dashBadge(est)}
+        </div>`;
+      }).join("");
+    } catch (e) { cont.innerHTML = _dashErr(e); }
+  }
+
+  async function dashRecordatorios() {
+    const cont = document.getElementById("dashRec");
+    const btn = document.getElementById("dashBtnEnviarTodos");
+    try {
+      _dashRec = await _dashGet(`/admin/recordatorios`);
+      const { fecha, turnos, direccion_cargada } = _dashRec;
+      document.getElementById("dashRecTitulo").textContent = "🔔 Recordatorios · " + formatFechaLabel(fecha);
+      const pend = turnos.filter(t => t.estado_recordatorio === "pendiente" && t.telefono).length;
+      const env = turnos.filter(t => t.estado_recordatorio !== "pendiente").length;
+      document.getElementById("dashRecResumen").textContent = turnos.length
+        ? `${turnos.length} turno${turnos.length !== 1 ? "s" : ""} · ${env} con recordatorio · ${pend} sin enviar`
+        : "";
+      btn.disabled = !pend || !direccion_cargada;
+      btn.textContent = pend ? `Enviar todos los pendientes (${pend})` : "Enviar todos los pendientes";
+      const aviso = direccion_cargada ? "" :
+        `<div style="background:#4a3a10;color:#ffd166;padding:8px 12px;font-size:12px">Falta cargar la dirección del consultorio (Config → Flujos). Sin ella no se pueden enviar.</div>`;
+      if (!turnos.length) { cont.innerHTML = aviso + '<div class="dash-vacio">No hay turnos registrados para ese día.</div>'; return; }
+      cont.innerHTML = aviso + turnos.map(t => {
+        const est = REC_ESTADOS[t.estado_recordatorio] || REC_ESTADOS.pendiente;
+        const puede = t.estado_recordatorio === "pendiente" && t.telefono && direccion_cargada;
+        return `<div class="dash-row">
+          <div class="dash-hora">${escHtml(t.hora || "")}</div>
+          <div class="dash-nombre">${escHtml(t.nombre || "Sin nombre")}${t.telefono ? "" : ' <small style="color:#cc6666">· sin teléfono</small>'}</div>
+          ${puede
+            ? `<button class="dash-btn verde" data-ev="${encodeURIComponent(t.event_id)}" data-nombre="${encodeURIComponent(t.nombre || "")}" onclick="dashEnviarUno(this)">Enviar</button>`
+            : _dashBadge(est)}
+        </div>`;
+      }).join("");
+    } catch (e) { cont.innerHTML = _dashErr(e); btn.disabled = true; }
+  }
+
+  async function dashEnviarUno(btn) {
+    const ev = decodeURIComponent(btn.dataset.ev);
+    btn.disabled = true; btn.textContent = "Enviando...";
+    const res = await enviarRecordatorioNotif(ev, null, true);
+    if (res === true) showToast(`Recordatorio enviado a ${decodeURIComponent(btn.dataset.nombre) || "el paciente"}`);
+    else { showToast(`No se envió: ${res}`); btn.disabled = false; btn.textContent = "Reintentar"; return; }
+    dashRecordatorios(); dashNovedades();
+  }
+
+  async function dashEnviarTodos() {
+    if (!_dashRec) return;
+    const pend = _dashRec.turnos.filter(t => t.estado_recordatorio === "pendiente" && t.telefono);
+    if (!pend.length) return;
+    const lista = pend.map(t => `• ${t.hora} ${t.nombre || t.telefono}`).join("\n");
+    if (!confirm(`¿Enviar ${pend.length} recordatorio${pend.length !== 1 ? "s" : ""} por WhatsApp?\n\nTurnos de: ${formatFechaLabel(_dashRec.fecha)}\n${lista}`)) return;
+    const btn = document.getElementById("dashBtnEnviarTodos");
+    btn.disabled = true;
+    let ok = 0; const errores = [];
+    for (const [i, t] of pend.entries()) {
+      btn.textContent = `Enviando ${i + 1}/${pend.length}...`;
+      const res = await enviarRecordatorioNotif(t.event_id, null, true);
+      if (res === true) ok++; else errores.push(`${t.nombre || t.telefono}: ${res}`);
+    }
+    showToast(errores.length ? `Enviados ${ok} de ${pend.length}. Fallaron: ${errores.join(" | ")}` : `Enviados ${ok} recordatorios`, errores.length ? 6000 : 2500);
+    dashRecordatorios(); dashNovedades();
+  }
+
+  async function dashNovedades() {
+    const cont = document.getElementById("dashNov");
+    try {
+      const nov = await _dashGet(`/admin/novedades`);
+      if (!nov.length) { cont.innerHTML = '<div class="dash-vacio">Sin novedades por ahora.</div>'; return; }
+      cont.innerHTML = nov.slice(0, 30).map(n => {
+        const turno = n.inicio ? `${new Date(n.inicio).toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "short", day: "2-digit", month: "2-digit" })} ${horaAR(n.inicio)}` : "";
+        return `<div class="dash-row">
+          <div class="dash-hora" style="font-weight:400;color:#8696a0">${horaAR(n.created_at)}</div>
+          <div class="dash-nombre" style="white-space:normal">${NOV_TIPOS[n.tipo] || escHtml(n.tipo)} · ${escHtml(n.nombre || n.telefono || "")}${turno ? ` <small>· turno ${turno}</small>` : ""}</div>
+        </div>`;
+      }).join("");
+    } catch (e) { cont.innerHTML = _dashErr(e); }
+  }
+
+  async function dashAtencion() {
+    const cont = document.getElementById("dashAtencion");
+    const badge = document.getElementById("dashAtencionCount");
+    try {
+      const [pacs, tasks] = await Promise.all([_dashGet(`/patients`), _dashGet(`/admin/pending-tasks`).catch(() => [])]);
+      const items = [];
+      (tasks || []).forEach(t => items.push({ orden: 0, tel: t.telefono, html:
+        `<span class="dash-badge" style="background:#3a2a0a;color:#f5c842">Coordinación</span>
+         <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)} <small>· no pudo en las fechas ofrecidas${t.motivo ? ` (${escHtml(t.motivo)})` : ""}</small></div>
+         <button class="dash-btn" onclick="dashAbrirMia()">Abrir Mía</button>` }));
+      (pacs || []).filter(p => p.modo === "humano").forEach(p => items.push({ orden: 1, tel: p.telefono, html:
+        `<span class="dash-badge" style="background:#4a1a1a;color:#ff8080">Esperando intervención</span>
+         <div class="dash-nombre">${escHtml(p.nombre || p.telefono)}</div>` }));
+      (pacs || []).filter(p => p.en_alerta && p.modo !== "humano").forEach(p => items.push({ orden: 2, tel: p.telefono, html:
+        `<span class="dash-badge" style="background:#4a3a10;color:#ffd166">⚠ Alerta</span>
+         <div class="dash-nombre">${escHtml(p.nombre || p.telefono)}</div>` }));
+      badge.style.display = items.length ? "" : "none";
+      badge.textContent = items.length;
+      if (!items.length) { cont.innerHTML = '<div class="dash-vacio">✅ Todo al día. No hay nada esperando tu intervención.</div>'; return; }
+      cont.innerHTML = items.sort((a, b) => a.orden - b.orden).map(i => `<div class="dash-row">${i.html}
+        <button class="dash-btn" data-tel="${encodeURIComponent(i.tel)}" onclick="dashAbrirChat(this)">Ver chat</button></div>`).join("");
+    } catch (e) { cont.innerHTML = _dashErr(e); }
+  }
+
+  function dashAbrirChat(btn) {
+    const tel = decodeURIComponent(btn.dataset.tel);
+    setView("chats");
+    if (patients.some(p => p.telefono === tel)) selectPatient(tel);
+    else showToast("No se encontró la conversación");
+  }
+  function dashAbrirMia() { if (!_miaAbierto) toggleMiaChat(); }
+
+  // Se actualiza cada minuto mientras el Inicio está a la vista
+  setInterval(() => {
+    if (!document.hidden && document.getElementById("inicioPanel").classList.contains("visible")) cargarInicio();
+  }, 60 * 1000);
+  setView("inicio");
 </script>
 </body>
 </html>
