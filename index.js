@@ -968,8 +968,12 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
   const pendingCtx = (() => {
     if (!pendingTask) return "";
     const motivo = pendingTask.motivo || "práctica pendiente";
-    const tieneRango = pendingTask.fecha_desde || pendingTask.fecha_hasta;
-    const rangoDesc = tieneRango
+    // Solo fecha de inicio ("a partir del 14"): no hay fecha límite, solo un mínimo
+    const soloDesde = !!pendingTask.fecha_desde && !pendingTask.fecha_hasta;
+    const tieneRango = (pendingTask.fecha_desde || pendingTask.fecha_hasta) && !soloDesde;
+    const rangoDesc = soloDesde
+      ? ` a partir del ${pendingTask.fecha_desde}`
+      : tieneRango
       ? ` dentro del rango ${pendingTask.fecha_desde || ""}–${pendingTask.fecha_hasta || ""}`
       : "";
 
@@ -978,6 +982,8 @@ async function runAgent(userMessage, telefono, consultorio_id = DEFAULT_CONSULTO
       ? `RANGO FIJO ESPECIFICADO POR EL DOCTOR: el turno debe ser entre el ${pendingTask.fecha_desde || ""} y el ${pendingTask.fecha_hasta || ""}. PROHIBIDO ofrecer o buscar turnos fuera de esas fechas. Como ninguna de las opciones enviadas sigue libre, buscá con check_availability SOLO dentro de esas fechas y ofrecé lo que devuelva. Si no hay nada libre en esas fechas, o el paciente no puede en ninguna, usá notificar_doctor_rechazo.`
       : tieneRango
       ? `RANGO FIJO ESPECIFICADO POR EL DOCTOR: el doctor indicó explícitamente que el turno debe ser entre el ${pendingTask.fecha_desde || ""} y el ${pendingTask.fecha_hasta || ""}. PROHIBIDO ofrecer o buscar turnos fuera de esas fechas. Si el paciente dice que necesita antes, después o en otro momento, respondé EXACTAMENTE: "Las opciones que tengo disponibles son las que te mandé. ¿Alguna te queda bien?" NO llames a check_availability bajo ninguna circunstancia. Si ninguna fecha le sirve, usá notificar_doctor_rechazo.`
+      : soloDesde
+      ? `FECHA MÍNIMA INDICADA POR EL DOCTOR: el turno tiene que ser a partir del ${pendingTask.fecha_desde} (nunca antes). El doctor NO fijó una fecha límite: si el paciente no puede en las opciones enviadas o pide otra fecha posterior (otra semana, otro mes), buscá con check_availability desde la fecha que pida (nunca antes del ${pendingTask.fecha_desde}) y ofrecé lo que devuelva. Nunca le digas que el doctor fijó un rango o una fecha de fin. Solo si pide una fecha anterior al ${pendingTask.fecha_desde}, explicale que el doctor indicó que sea a partir de esa fecha y ofrecele lo más próximo desde ahí.`
       : `Si el paciente pide fechas diferentes, podés usar check_availability para buscar otras opciones y ofrecérselas. Si no hay lugar en el rango pedido, el sistema sigue buscando solo hasta 365 días.`;
 
     const opcionesEnviadas = (pendingTask.opciones
@@ -1049,6 +1055,16 @@ ${importanteCtx}`;
         }
         // Un pedido para otra persona (aparte de la coordinación) no está atado al rango del doctor
         const esAparte = !!pendingTask && pedidoAparteDeCoordinacion(block.input, patient, familiaresTitular, familiarCoordinacion, pideParaSiMismo).aparte;
+        if (block.name === "check_availability" && pendingTask?.fecha_desde && !pendingTask?.fecha_hasta && !esAparte) {
+          const minimo = pendingTask.fecha_desde; // YYYY-MM-DD
+          const reqDesde = String(block.input.fecha_desde || "").slice(0, 10);
+          if (!reqDesde || reqDesde < minimo) {
+            const reqHasta = String(block.input.fecha_hasta || "").slice(0, 10);
+            block.input = { ...block.input, fecha_desde: `${minimo}T00:00:00-03:00` };
+            if (!reqHasta || reqHasta <= minimo) block.input.fecha_hasta = `${sumarDiasYMD(minimo, 7)}T23:59:59-03:00`;
+            console.log(`[agent] check_availability — coordinación a partir del ${minimo}: búsqueda ajustada a ${block.input.fecha_desde.slice(0,10)} → ${String(block.input.fecha_hasta).slice(0,10)}`);
+          }
+        }
         if (block.name === "check_availability" && pendingTask?.fecha_desde && pendingTask?.fecha_hasta && !esAparte) {
           const rangoDesde = pendingTask.fecha_desde; // YYYY-MM-DD
           const rangoHasta = pendingTask.fecha_hasta;
@@ -1953,7 +1969,7 @@ const ADMIN_MIA_TOOLS = [
         mensaje:         { type: "string", description: "Texto completo del mensaje (para mostrar en el panel)" },
         duracion_min:    { type: "integer", description: "Duración del turno en minutos: la misma que usaste en ver_disponibilidad_rango (la de la práctica)." },
         fecha_desde:     { type: "string", description: "Fecha inicio del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" },
-        fecha_hasta:     { type: "string", description: "Fecha fin del rango ofrecido (YYYY-MM-DD), si el doctor especificó un rango" },
+        fecha_hasta:     { type: "string", description: "Fecha fin (YYYY-MM-DD) SOLO si el doctor dijo hasta cuándo. Si dio solo una fecha de inicio ('a partir del 14'), dejalo vacío." },
         familiar_id:     { type: "integer", description: "Solo si el turno es para una persona de un grupo familiar: el familiar_id que devolvió buscar_paciente. En ese caso 'telefono' es el del titular de esa misma línea." }
       },
       required: ["telefono", "nombre_paciente", "motivo", "opciones", "mensaje"]
@@ -1976,7 +1992,8 @@ Cuando te pidan coordinar un turno para un paciente:
    - Elegí del catálogo de arriba la práctica que corresponda al motivo que dijo el doctor y usá su duración.
    - Si el doctor no mencionó ninguna práctica (por ejemplo "un turno lo antes posible"), usá la duración de "Control de rutina".
    - Si mencionó algo que no está claro a qué práctica del catálogo corresponde, preguntale cuál es antes de buscar.
-   - Si el doctor especificó fechas → usá ese rango exacto
+   - Si el doctor especificó fechas con inicio y fin (ej: "entre el 20 y el 30", "la semana del 10", "en enero") → usá ese rango exacto
+   - Si el doctor dio SOLO una fecha de inicio (ej: "a partir del 14 de enero", "desde febrero", "después del 10") → buscá desde esa fecha hasta 7 días después con sin_rango_explicito=true. Esa fecha de fin la ponés vos solo para buscar: NO es una restricción del doctor.
    - Si NO especificó fechas (dijo "lo antes posible", "cuanto antes", "urgente", o no dijo nada) → buscá desde hoy hasta 7 días adelante con sin_rango_explicito=true, SIN preguntarle al doctor. El sistema sigue buscando solo hasta encontrar turnos. NUNCA preguntes por el rango si no se especificó uno.
 4. Si hay opciones disponibles → usá preparar_mensaje_paciente de inmediato y avisale al doctor que ya le enviaste las opciones al paciente. NO le mostrés las opciones al doctor ni esperés su confirmación.
 5. Si NO hay opciones disponibles → avisale al doctor que no encontraste turnos (en el rango que pidió, o en los próximos 365 días si no especificó rango) para que indique otro.
@@ -1987,6 +2004,7 @@ En preparar_mensaje_paciente usá estos campos:
 - opciones: solo la lista de horarios con bullets (ej: "• Jue 14/8 a las 10:00 | • Vie 15/8 a las 09:30") — es el {{3}} del template, sin saltos de línea
 - mensaje: el texto completo del mensaje tal como lo verá el doctor en el panel
 - fecha_desde / fecha_hasta: SOLO si el doctor explícitamente indicó un rango de fechas como restricción (ej: "entre el 20 y el 30 de noviembre"). NO los pases si el doctor dijo "lo antes posible" o no especificó fechas — en ese caso dejá esos campos vacíos para que el paciente pueda pedir otras fechas libremente.
+- Si el doctor dio SOLO una fecha de inicio ("a partir del 14 de enero"), pasá SOLO fecha_desde y dejá fecha_hasta vacío: el paciente puede elegir cualquier fecha desde ahí en adelante.
 
 El template que se envía al paciente es exactamente:
 "Hola [nombre]! Te escribe Mía, la asistente del [consultorio]. El doctor me pidió coordinarte un turno para tu [motivo]. Tengo estas opciones disponibles:\n\n[opciones]\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias."
@@ -1998,6 +2016,25 @@ Hablá de forma directa y profesional. No necesitás ser formal con el doctor, p
 }
 
 // ─── Loop de Mía modo admin (reutilizado por panel y webhook de equipo) ────────
+// Lo que escribió el doctor para la coordinación en curso (desde la última coordinación enviada)
+function textoDoctorCoordinacion(hist) {
+  const textos = [];
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const m = hist[i];
+    if (m.role === "user" && typeof m.content === "string") textos.unshift(m.content);
+    // Una coordinación anterior ya enviada: lo de antes corresponde a otro pedido
+    if (textos.length && m.role === "assistant" && Array.isArray(m.content) && m.content.some(b => b.type === "tool_use" && b.name === "preparar_mensaje_paciente")) break;
+  }
+  return textos.join("\n");
+}
+// "a partir del 14", "desde febrero", "después del 10", "en adelante" — sin decir hasta cuándo
+function doctorDioSoloInicio(texto) {
+  const t = String(texto || "").toLowerCase();
+  const inicio = /a partir d|desde (el|la|mediados|principios|fines?|fin|comienzos?|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|\d)|despu[eé]s del?\b|en adelante/.test(t);
+  const fin = /hasta|\bentre\b|antes del?\b|\bal \d|\by el \d|como m[aá]ximo|a m[aá]s tardar|l[ií]mite/.test(t);
+  return inicio && !fin;
+}
+
 async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id, perfil, config, canal = "panel" }) {
   const doctorNombre = senderUser?.nombre || senderUser?.email || "el doctor";
   const fechaHoy = new Date().toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "long", day: "numeric", month: "long", year: "numeric" });
@@ -2105,7 +2142,12 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           // Solo usar el rango si el modelo lo pasó explícitamente (doctor especificó fechas).
           // rangoConsultado NO se inyecta aquí: es el rango de búsqueda interna, no una restricción del doctor.
           const fecha_desde = input.fecha_desde || null;
-          const fecha_hasta = input.fecha_hasta || null;
+          let fecha_hasta = input.fecha_hasta || null;
+          // El doctor dio solo una fecha de inicio ("a partir del 14"): el fin que usó el modelo para buscar no es una restricción
+          if (fecha_desde && fecha_hasta && doctorDioSoloInicio(textoDoctorCoordinacion(histActualizada))) {
+            console.log(`[admin-mia] preparar_mensaje_paciente — el doctor dio solo fecha de inicio: se descarta fecha_hasta ${fecha_hasta}`);
+            fecha_hasta = null;
+          }
           console.log(`[admin-mia] preparar_mensaje_paciente — rango guardado: ${fecha_desde} → ${fecha_hasta}`);
           const ts = new Date().toISOString();
           const perfilEnvio = await db.getActiveProfile(consultorio_id).catch(() => null);
