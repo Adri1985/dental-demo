@@ -479,6 +479,21 @@ async function getAppointmentsByDay(fecha, creds) {
     });
 }
 
+// Inicio y duración de un evento (para saber qué hueco deja al borrarlo). null si no existe.
+async function getEvento({ event_id, creds }) {
+  const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
+  const calendar = google.calendar({ version: "v3", auth: getAuthClient(sa) });
+  const { data: ev } = await calendar.events.get({ calendarId: CALENDAR_ID, eventId: event_id });
+  if (!ev?.start?.dateTime) return null;
+  const desc = ev.description || "";
+  return {
+    inicio: ev.start.dateTime,
+    duracion_min: ev.end?.dateTime ? Math.round((new Date(ev.end.dateTime) - new Date(ev.start.dateTime)) / 60000) : 30,
+    telefono: ((/Teléfono:\s*(.+)/.exec(desc) || [])[1] || "").trim() || null,
+    ocupaba: ev.transparency !== "transparent",
+  };
+}
+
 /**
  * Cancela un evento por ID.
  */
@@ -675,6 +690,7 @@ module.exports = {
   horariosLibres,
   marcarACA,
   marcarASA,
+  getEvento,
   listarTurnosDeMia,
   checkAvailability,
   createAppointment,

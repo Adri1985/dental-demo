@@ -379,7 +379,7 @@
       <div class="dash-card">
         <div class="dash-card-head">
           <div class="dash-card-title">⚠️ Requiere tu atención <span class="dash-count" id="dashAtencionCount" style="display:none"></span></div>
-          <div class="dash-card-sub">Alertas, chats esperando intervención y coordinaciones donde Mía te consulta</div>
+          <div class="dash-card-sub">Turnos liberados para la lista de espera, alertas, chats esperando intervención y coordinaciones donde Mía te consulta</div>
         </div>
         <div class="dash-card-body" id="dashAtencion"><div class="dash-vacio">Cargando...</div></div>
         <div class="dash-card-foot"><button class="dash-link" onclick="setView('chats')">Ir a los chats →</button></div>
@@ -488,6 +488,16 @@
         <option value="errores">Con errores</option>
       </select>
       <button class="btn" style="font-size:12px;padding:6px 12px;border:1px solid #3a4952;color:#8696a0" onclick="cargarCoordinaciones()">Actualizar</button>
+    </div>
+    <div id="leCaja" style="background:#111b21;border:1px solid #2a3942;border-radius:12px;overflow:hidden">
+      <div style="padding:12px 16px;border-bottom:1px solid #2a3942;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <div style="flex:1;min-width:200px">
+          <div style="font-size:14px;font-weight:700;color:#e9edef">🕐 Lista de espera <span id="leCount" style="color:#8696a0;font-weight:400"></span></div>
+          <div style="font-size:12px;color:#8696a0;margin-top:2px">Se agregan pidiéndoselo a Mía ("poné a Juan en lista de espera para un control la semana que viene"). Si un paciente cancela en ese rango, te avisamos.</div>
+        </div>
+        <label style="font-size:12px;color:#8696a0;display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="leVerCerradas" onchange="renderListaEspera()"> Ver cerradas</label>
+      </div>
+      <div id="leLista"><div class="dash-vacio">Cargando...</div></div>
     </div>
     <div id="coordLista" style="display:flex;flex-direction:column;gap:2px">
       <div style="color:#8696a0;font-size:13px">Cargando…</div>
@@ -2877,7 +2887,65 @@
     cancelled:    { txt: "Reemplazada o cancelada",      bg: "#2a3942", fg: "#8696a0" },
   };
 
+  // ─── LISTA DE ESPERA ─────────────────────────────────────────
+  let _leData = [];
+  const _fechaCorta = ymd => { const [y, m, d] = String(ymd).split("-").map(Number); return new Date(y, m - 1, d).toLocaleDateString("es-AR", { weekday: "short", day: "numeric", month: "numeric" }); };
+  const _leRango = e => e.fecha_desde === e.fecha_hasta ? _fechaCorta(e.fecha_desde) : `${_fechaCorta(e.fecha_desde)} al ${_fechaCorta(e.fecha_hasta)}`;
+  const _leHueco = e => e.estado === "esperando" && e.hueco_inicio && new Date(e.hueco_inicio) > new Date() && e.hueco_libre !== false;
+  async function cargarListaEspera() {
+    try {
+      const r = await fetch(`${API}/admin/lista-espera`, { headers: authH() });
+      if (!r.ok) throw new Error();
+      _leData = await r.json();
+      renderListaEspera();
+    } catch { document.getElementById("leLista").innerHTML = '<div class="dash-vacio" style="color:#ff8080">No se pudo cargar la lista de espera.</div>'; }
+  }
+  function renderListaEspera() {
+    const cont = document.getElementById("leLista");
+    const hoy = fechaHoy();
+    const activas = _leData.filter(e => e.estado === "esperando");
+    document.getElementById("leCount").textContent = activas.length ? `(${activas.length})` : "";
+    const datos = document.getElementById("leVerCerradas").checked ? _leData : activas;
+    if (!datos.length) { cont.innerHTML = '<div class="dash-vacio">No hay nadie en lista de espera.</div>'; return; }
+    const ESTADO = { agendado: ["Agendó", "#103d2e", "#25d366"], quitado: ["Quitado", "#2a3942", "#8696a0"] };
+    cont.innerHTML = datos.map(e => {
+      const vencida = e.estado === "esperando" && e.fecha_hasta < hoy;
+      const [txt, bg, fg] = e.estado !== "esperando" ? ESTADO[e.estado] || [e.estado, "#2a3942", "#8696a0"]
+        : vencida ? ["Vencido", "#4a3a10", "#ffd166"] : _leHueco(e) ? [`Se liberó ${e.hueco_label}`, "#0f2a22", "#00d4a0"] : ["Esperando", "#1a3a5c", "#7ecbff"];
+      const quien = e.familiar_id ? ` <small>· grupo de ${escHtml(e.titular_nombre || e.telefono)}</small>` : "";
+      const detalle = [e.motivo, `${e.duracion_min || 30} min`, e.nota].filter(Boolean).map(escHtml).join(" · ");
+      const datosBtn = `data-id="${e.id}" data-nombre="${encodeURIComponent(e.nombre || e.telefono)}" data-tel="${encodeURIComponent(e.telefono)}" data-motivo="${encodeURIComponent(e.motivo || "")}" data-dur="${e.duracion_min || 30}" data-hueco="${encodeURIComponent(e.hueco_label || "")}"`;
+      return `<div class="dash-row" style="flex-wrap:wrap${e.estado !== "esperando" ? ";opacity:.6" : ""}">
+        <div class="dash-nombre" style="white-space:normal;min-width:180px">${escHtml(e.nombre || e.telefono)}${quien}<br><small>${detalle} · ${_leRango(e)} · agregado por ${escHtml(e.creado_por || "—")}${e.cerrado_detalle ? ` · ${escHtml(e.cerrado_detalle)}` : ""}</small></div>
+        <span class="dash-badge" style="background:${bg};color:${fg}">${escHtml(txt)}</span>
+        ${_leHueco(e) ? `<button class="dash-btn verde" ${datosBtn} onclick="ofrecerHueco(this)">Ofrecer</button>` : ""}
+        ${e.estado === "esperando" ? `<button class="dash-btn" ${datosBtn} onclick="quitarDeListaEspera(this)">Quitar</button>` : ""}
+      </div>`;
+    }).join("");
+  }
+  async function quitarDeListaEspera(btn) {
+    const nombre = decodeURIComponent(btn.dataset.nombre);
+    if (!confirm(`¿Sacar a ${nombre} de la lista de espera?`)) return;
+    btn.disabled = true;
+    const r = await fetch(`${API}/admin/lista-espera/${btn.dataset.id}/quitar`, { method: "POST", headers: authH() }).catch(() => null);
+    if (!r?.ok) { showToast("No se pudo quitar"); btn.disabled = false; return; }
+    showToast(`${nombre} salió de la lista de espera`);
+    cargarListaEspera();
+    if (document.getElementById("inicioPanel").classList.contains("visible")) dashAtencion();
+  }
+  // Abre Mía con el pedido ya escrito: el equipo lo revisa y lo envía (Mía verifica que el horario siga libre)
+  function ofrecerHueco(btn) {
+    const d = k => decodeURIComponent(btn.dataset[k] || "");
+    const texto = `Ofrecele a ${d("nombre")} (tel ${d("tel")}) el turno del ${d("hueco")} para ${d("motivo") || "su turno"} (${btn.dataset.dur} min)`;
+    if (!_miaAbierto) toggleMiaChat();
+    const input = document.getElementById("miaChatInput");
+    input.value = texto;
+    setTimeout(() => { input.focus(); input.setSelectionRange(texto.length, texto.length); }, 320);
+    showToast("Revisá el pedido y envialo a Mía");
+  }
+
   async function cargarCoordinaciones() {
+    cargarListaEspera();
     const cont = document.getElementById("coordLista");
     try {
       const r = await fetch(`${API}/admin/coordinaciones`, { headers: authH() });
@@ -2891,6 +2959,10 @@
     const d = a.datos || {};
     if (a.herramienta === "buscar_paciente") return `Buscó paciente: "${d.nombre || ""}"`;
     if (a.herramienta === "ver_disponibilidad_rango") return `Consultó disponibilidad ${d.fecha_desde || ""} → ${d.fecha_hasta || ""}${d.sin_rango_explicito ? " (sin rango del doctor)" : ""}`;
+    if (a.herramienta === "agregar_lista_espera") return `Lista de espera: ${d.motivo || ""} del ${d.fecha_desde || ""} al ${d.fecha_hasta || ""} (${d.telefono || ""})${d.aunque_haya_lugar ? " — aunque había lugar" : ""}`;
+    if (a.herramienta === "ver_lista_espera") return "Consultó la lista de espera";
+    if (a.herramienta === "quitar_lista_espera") return `Quitó de la lista de espera (id ${d.id})`;
+    if (a.herramienta === "ver_disponibilidad_rango" && d.horario) return `Verificó el horario ${d.fecha_desde || ""} ${d.horario}`;
     if (a.herramienta === "preparar_mensaje_paciente") return `Envió coordinación a ${d.nombre_paciente || ""} (${d.telefono || ""}) para ${d.motivo || ""}${d.fecha_desde ? ` — rango ${d.fecha_desde} → ${d.fecha_hasta}` : ""}`;
     return a.herramienta;
   }
@@ -3278,8 +3350,13 @@
     const cont = document.getElementById("dashAtencion");
     const badge = document.getElementById("dashAtencionCount");
     try {
-      const [pacs, tasks] = await Promise.all([_dashGet(`/patients`), _dashGet(`/admin/pending-tasks`).catch(() => [])]);
+      const [pacs, tasks, espera] = await Promise.all([_dashGet(`/patients`), _dashGet(`/admin/pending-tasks`).catch(() => []), _dashGet(`/admin/lista-espera`).catch(() => [])]);
       const items = [];
+      _leData = espera || [];
+      (espera || []).filter(_leHueco).forEach(e => items.push({ orden: -1, tel: e.telefono, html:
+        `<span class="dash-badge" style="background:#0f2a22;color:#00d4a0">Lista de espera</span>
+         <div class="dash-nombre" style="white-space:normal">${escHtml(e.nombre || e.telefono)} <small>· se liberó ${escHtml(e.hueco_label)} (${escHtml(e.motivo || "turno")})</small></div>
+         <button class="dash-btn verde" data-id="${e.id}" data-nombre="${encodeURIComponent(e.nombre || e.telefono)}" data-tel="${encodeURIComponent(e.telefono)}" data-motivo="${encodeURIComponent(e.motivo || "")}" data-dur="${e.duracion_min || 30}" data-hueco="${encodeURIComponent(e.hueco_label || "")}" onclick="ofrecerHueco(this)">Ofrecer</button>` }));
       (tasks || []).forEach(t => items.push({ orden: 0, tel: t.telefono, html:
         `<span class="dash-badge" style="background:#3a2a0a;color:#f5c842">Coordinación</span>
          <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)} <small>· no pudo en las fechas ofrecidas${t.motivo ? ` (${escHtml(t.motivo)})` : ""}</small></div>

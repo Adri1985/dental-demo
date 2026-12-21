@@ -10,7 +10,7 @@ const {
   checkAvailability, createAppointment, cancelAppointment,
   findPatientByIdentifier, getPatientAppointments, getAppointmentsByDay,
   getRegisteredPatientsInRange, createBlockEvent, getAvailableSlotsInRange, validarHorarioAtencion,
-  marcarACA, marcarASA, listarTurnosDeMia, horariosLibres,
+  marcarACA, marcarASA, getEvento, listarTurnosDeMia, horariosLibres,
 } = require("./calendar");
 const { google } = require("googleapis");
 const { getSystemPrompt, TOOLS, config } = require("./agent");
@@ -412,6 +412,61 @@ async function avisarEquipo(consultorio_id, texto, perfil) {
   }
 }
 
+// ── Lista de espera ────────────────────────────────────────────
+const HORARIOS_CFG = cfg => ({ manana_desde: cfg?.horario_manana_desde, manana_hasta: cfg?.horario_manana_hasta, tarde_desde: cfg?.horario_tarde_desde, tarde_hasta: cfg?.horario_tarde_hasta });
+// "Jue 14/1 a las 10:30" (mismo formato que las opciones de las coordinaciones)
+function labelTurno(inicio) {
+  const d = new Date(new Date(inicio).getTime() - 3 * 3600 * 1000);
+  const hm = `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+  return `${DIAS_OPC[d.getUTCDay()]} ${d.getUTCDate()}/${d.getUTCMonth() + 1} a las ${hm}`;
+}
+const ymdDe = inicio => new Date(new Date(inicio).getTime() - 3 * 3600 * 1000).toISOString().slice(0, 10);
+const isoAR = ms => { const d = new Date(ms - 3 * 3600 * 1000); return `${d.toISOString().slice(0, 16)}:00-03:00`; };
+
+// Se liberó un turno (el paciente canceló, avisó ACA o lo movió): busca en la lista de espera quién entra en ese hueco
+// y le avisa al equipo, que decide a quién ofrecérselo. No le escribe a ningún paciente.
+async function revisarListaEspera({ consultorio_id, perfil, inicio, duracion_min, excluir = {}, origen = "cancelación" }) {
+  if (!db.pool || !inicio) return [];
+  const ini = new Date(inicio);
+  if (isNaN(ini) || ini.getTime() < Date.now() + 60 * 60 * 1000) return []; // ya pasó o es en menos de una hora
+  const entradas = (await db.getListaEsperaParaFecha(consultorio_id, ymdDe(ini)))
+    .filter(e => !(variantesTelefono(excluir.telefono).includes(e.telefono) && (e.familiar_id || null) === (excluir.familiar_id || null)));
+  if (!entradas.length) return [];
+  const cfg = await db.getConfig().catch(() => ({}));
+  const creds = credsCalendar(perfil);
+  const PASO = 30 * 60000;
+  const finLiberado = ini.getTime() + (parseInt(duracion_min) || 30) * 60000;
+  const porDuracion = {};
+  const candidatos = [];
+  for (const e of entradas) {
+    const dur = parseInt(e.duracion_min) || 30;
+    if (!porDuracion[dur]) {
+      // Inicios que usan el hueco liberado (puede sumarse tiempo libre de al lado): primero el del turno liberado
+      const inicios = [];
+      for (let t = ini.getTime() - dur * 60000 + PASO; t < finLiberado; t += PASO) {
+        if (t >= Date.now() + 60 * 60 * 1000 && ymdDe(t) === ymdDe(ini) && !validarHorarioAtencion(isoAR(t), dur, HORARIOS_CFG(cfg))) inicios.push(isoAR(t));
+      }
+      const libres = inicios.length ? await horariosLibres({ inicios, duracion_minutos: dur, creds }) : [];
+      porDuracion[dur] = libres.sort((a, b) => Math.abs(new Date(a) - ini) - Math.abs(new Date(b) - ini))[0] || null;
+    }
+    if (porDuracion[dur]) candidatos.push({ entrada: e, inicio: porDuracion[dur], label: labelTurno(porDuracion[dur]) });
+  }
+  if (!candidatos.length) { console.log(`[lista-espera] hueco ${labelTurno(ini)}: ${entradas.length} en espera para ese día, ninguno entra`); return []; }
+  await db.marcarHuecoListaEspera(candidatos.map(c => ({ id: c.entrada.id, inicio: c.inicio, label: c.label })));
+  const persona = c => c.entrada.nombre || c.entrada.telefono;
+  const lineas = candidatos.slice(0, 5).map((c, i) =>
+    `${i + 1}. ${persona(c)} — ${c.entrada.motivo || "turno"} (${c.entrada.duracion_min || 30} min) · ${c.label}${c.entrada.nota ? ` · ${c.entrada.nota}` : ""}`);
+  const primero = candidatos[0];
+  const texto = `🕐 Se liberó un turno (${origen}): ${labelTurno(ini)}.\nEn lista de espera para ese día:\n${lineas.join("\n")}${candidatos.length > 5 ? `\n…y ${candidatos.length - 5} más (ver panel → Coordinaciones)` : ""}\n\nPara ofrecérselo, decime: "ofrecele a ${persona(primero)} el turno del ${primero.label}".`;
+  await avisarEquipo(consultorio_id, texto, perfil);
+  console.log(`[lista-espera] hueco ${labelTurno(ini)} (${origen}): avisado al equipo — candidatos ${candidatos.map(c => `${c.entrada.id}:${persona(c)}`).join(", ")}`);
+  return candidatos;
+}
+// En segundo plano: la respuesta al paciente no espera la búsqueda
+function revisarListaEsperaSinEsperar(args) {
+  revisarListaEspera(args).catch(e => console.error("[lista-espera] error revisando hueco:", e.message));
+}
+
 // Instante del turno: si la fecha no trae zona horaria, es hora Argentina
 function inicioTurno(fecha_hora) {
   const f = String(fecha_hora || "");
@@ -714,7 +769,8 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
           try {
             await cancelAppointment({ event_id: turnoAReemplazar.event_id, creds });
             reemplazo = { turno_anterior_cancelado: turnoAReemplazar.label };
-            await db.cambiarEstadoTurno(turnoAReemplazar.event_id, "reprogramado", "el paciente lo movió a otro horario").catch(() => {});
+            const movidoReg = await db.cambiarEstadoTurno(turnoAReemplazar.event_id, "reprogramado", "el paciente lo movió a otro horario").catch(() => null);
+            revisarListaEsperaSinEsperar({ consultorio_id, perfil, inicio: turnoAReemplazar.inicio, duracion_min: movidoReg?.duracion_min, excluir: { telefono: movidoReg?.telefono || telefono, familiar_id: movidoReg?.familiar_id }, origen: "el paciente movió su turno" });
             console.log(`[agent] reprogramación — ${telefono}: cancelado ${turnoAReemplazar.event_id} (${turnoAReemplazar.label})`);
           } catch (e) {
             console.error(`[agent] reprogramación — no se pudo cancelar ${turnoAReemplazar.event_id}:`, e.message);
@@ -789,7 +845,8 @@ async function executeTool(name, input, telefono, cfg = {}, perfil = null, consu
         return { ok: false, error: `No se pudo cancelar el turno del ${turno.label} en el calendario. No le digas que se canceló.` };
       }
       // La marca de "ya vio la lista" se mantiene (30 min): el paciente puede pedir cancelar varios a la vez
-      await db.cambiarEstadoTurno(input.event_id, "cancelado", "cancelado por el paciente por WhatsApp").catch(() => {});
+      const canceladoReg = await db.cambiarEstadoTurno(input.event_id, "cancelado", "cancelado por el paciente por WhatsApp").catch(() => null);
+      revisarListaEsperaSinEsperar({ consultorio_id, perfil, inicio: turno.inicio, duracion_min: canceladoReg?.duracion_min, excluir: { telefono: canceladoReg?.telefono || telefono, familiar_id: canceladoReg?.familiar_id }, origen: "el paciente canceló" });
       return { ...res, turno_cancelado: turno.label, paciente: turno.paciente || null, nota: `Confirmale al paciente que se canceló el turno${turno.responsable && turno.paciente ? ` de ${turno.paciente}` : ""} del ${turno.label}.` };
     }
     case "get_patient_appointments": {
@@ -1499,6 +1556,7 @@ async function procesarRespuestaRecordatorio({ telefono, from, texto, esBoton, c
     const quien = turno.familiar_id && turno.nombre ? `${titular} avisó que ${turno.nombre} NO asiste a su turno` : `${(patient?.nombre && patient.nombre !== "Paciente") ? patient.nombre : (turno.nombre || telefono)} avisó que NO asiste a su turno`;
     const aviso = `❌ ${quien} de ${cuando}${turno.practica ? ` (${turno.practica})` : ""}${turnoYaConfirmado ? " (lo había confirmado antes)" : ""}. Quedó como ACA y el horario se liberó${calendarOk ? "" : " — ⚠ no se pudo actualizar Calendar, revisalo a mano"}.`;
     await avisarEquipo(consultorio_id, aviso, perfil);
+    if (calendarOk) revisarListaEsperaSinEsperar({ consultorio_id, perfil, inicio: turno.inicio, duracion_min: turno.duracion_min, excluir: { telefono: turno.telefono, familiar_id: turno.familiar_id }, origen: "avisó que no viene (ACA)" });
     // Los otros titulares de la persona (por ejemplo, el otro padre) se enteran de la cancelación
     if (turno.familiar_id) {
       const otros = (await db.getTitularesDeFamiliar(turno.familiar_id).catch(() => []))
@@ -1869,9 +1927,13 @@ app.delete("/patients/:telefono", authMiddleware, async (req, res) => {
 app.delete("/appointments/:eventId", authMiddleware, async (req, res) => {
   try {
     const perfil = await getPerfilActivo(consultorioDe(req));
+    // Qué hueco deja (para la lista de espera): se lee antes de borrarlo
+    const evento = await getEvento({ event_id: req.params.eventId, creds: credsCalendar(perfil) }).catch(() => null);
     await cancelAppointment({ event_id: req.params.eventId, creds: credsCalendar(perfil) });
     console.log(`[turnos] evento ${req.params.eventId} eliminado por ${req.user.email}`);
-    await db.cambiarEstadoTurno(req.params.eventId, "cancelado", `eliminado desde el panel por ${req.user.email}`).catch(() => {});
+    const borradoReg = await db.cambiarEstadoTurno(req.params.eventId, "cancelado", `eliminado desde el panel por ${req.user.email}`).catch(() => null);
+    // Si ocupaba el horario (no era un ACA ni un evento "Disponible"), puede servirle a alguien de la lista de espera
+    if (evento?.ocupaba) revisarListaEsperaSinEsperar({ consultorio_id: consultorioDe(req), perfil, inicio: evento.inicio, duracion_min: borradoReg?.duracion_min || evento.duracion_min, excluir: { telefono: borradoReg?.telefono || evento.telefono, familiar_id: borradoReg?.familiar_id }, origen: "se eliminó desde el panel" });
     res.json({ ok: true });
   } catch (err) {
     console.error("[DELETE /appointments]", err.message);
@@ -1951,7 +2013,8 @@ const ADMIN_MIA_TOOLS = [
         fecha_desde: { type: "string", description: "Fecha inicio YYYY-MM-DD" },
         fecha_hasta: { type: "string", description: "Fecha fin YYYY-MM-DD" },
         duracion_min: { type: "integer", description: "Duración de la práctica en minutos, según el catálogo de prácticas.", default: 30 },
-        sin_rango_explicito: { type: "boolean", description: "true si el doctor NO especificó fechas (dijo 'lo antes posible' o nada). El sistema sigue buscando de a 7 días hasta encontrar disponibilidad, hasta 365 días." }
+        sin_rango_explicito: { type: "boolean", description: "true si el doctor NO especificó fechas (dijo 'lo antes posible' o nada). El sistema sigue buscando de a 7 días hasta encontrar disponibilidad, hasta 365 días." },
+        horario: { type: "string", description: "Solo para verificar UN horario puntual que pidió el doctor (ej: ofrecer el turno que se liberó): hora HH:MM del día fecha_desde. Devuelve si ese horario está libre." }
       },
       required: ["fecha_desde", "fecha_hasta"]
     }
@@ -1974,6 +2037,34 @@ const ADMIN_MIA_TOOLS = [
       },
       required: ["telefono", "nombre_paciente", "motivo", "opciones", "mensaje"]
     }
+  },
+  {
+    name: "agregar_lista_espera",
+    description: "Pone a un paciente en lista de espera para un rango de fechas. ANTES de anotarlo, el sistema se fija si ya hay lugar en ese rango: si hay, NO lo anota y te devuelve los horarios libres. Cuando otro paciente cancela un turno dentro del rango, se le avisa al equipo para ofrecérselo. No le envía ningún mensaje al paciente.",
+    input_schema: {
+      type: "object",
+      properties: {
+        telefono:      { type: "string", description: "Teléfono copiado EXACTAMENTE como lo devolvió buscar_paciente (si es de un grupo familiar, el del titular de esa línea)." },
+        familiar_id:   { type: "integer", description: "Solo si es para una persona de un grupo familiar: el familiar_id de buscar_paciente." },
+        motivo:        { type: "string", description: "Práctica o motivo del turno (ej: 'control')." },
+        duracion_min:  { type: "integer", description: "Duración de la práctica según el catálogo." },
+        fecha_desde:   { type: "string", description: "Primer día del rango (YYYY-MM-DD)." },
+        fecha_hasta:   { type: "string", description: "Último día del rango (YYYY-MM-DD). Si el doctor dijo un solo día, es el mismo que fecha_desde." },
+        nota:          { type: "string", description: "Preferencias que dijo el doctor y no son fechas (ej: 'solo a la tarde'). Opcional." },
+        aunque_haya_lugar: { type: "boolean", description: "true SOLO si ya le dijiste al doctor que hay lugar y él igual pidió anotarlo en la lista." }
+      },
+      required: ["telefono", "motivo", "duracion_min", "fecha_desde", "fecha_hasta"]
+    }
+  },
+  {
+    name: "ver_lista_espera",
+    description: "Muestra quiénes están en lista de espera (con su id, rango y motivo).",
+    input_schema: { type: "object", properties: {} }
+  },
+  {
+    name: "quitar_lista_espera",
+    description: "Saca a alguien de la lista de espera. Usá el id que devuelve ver_lista_espera.",
+    input_schema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] }
   }
 ];
 
@@ -2009,6 +2100,13 @@ En preparar_mensaje_paciente usá estos campos:
 El template que se envía al paciente es exactamente:
 "Hola [nombre]! Te escribe Mía, la asistente del [consultorio]. El doctor me pidió coordinarte un turno para tu [motivo]. Tengo estas opciones disponibles:\n\n[opciones]\n\nAlguna te queda bien?. Comentame asi lo agendamos. Muchas gracias."
 El nombre del consultorio lo completa el sistema; no hace falta pasarlo.
+
+LISTA DE ESPERA:
+- Si el doctor pide poner a alguien en lista de espera ("poné a Juan en lista de espera para un control la semana que viene"): buscá al paciente (mismos pasos 1 y 2), elegí la duración del catálogo, convertí las fechas a un rango concreto ("la semana que viene" = de lunes a viernes de esa semana; un día puntual = ese día) y usá agregar_lista_espera. No uses ver_disponibilidad_rango antes: agregar_lista_espera ya se fija si hay lugar.
+- Si agregar_lista_espera responde que HAY LUGAR, no quedó anotado: decile al doctor qué horarios hay y preguntale si se los mandás al paciente (preparar_mensaje_paciente, con fecha_desde y fecha_hasta = ese rango) o si igual lo anotás en la lista (agregar_lista_espera con aunque_haya_lugar=true). No hagas ninguna de las dos cosas sin que te conteste.
+- Si en una coordinación con fechas del doctor no hay lugar en ese rango (paso 5), ofrecele también anotarlo en lista de espera.
+- Si el doctor pide ofrecerle a alguien un horario puntual (por ejemplo, el turno que se liberó: "ofrecele a Juan el turno del jueves 14/1 a las 10:30"): verificá ese horario con ver_disponibilidad_rango (fecha_desde = fecha_hasta = ese día, horario = HH:MM, duracion_min = la de la práctica). Si está libre, usá preparar_mensaje_paciente con esa ÚNICA opción y fecha_desde = fecha_hasta = ese día, y avisale al doctor que se lo ofreciste. Si ya no está libre, decíselo y no envíes nada.
+- "¿Quién está en lista de espera?" → ver_lista_espera. "Sacá a Juan de la lista" → ver_lista_espera y quitar_lista_espera con su id.
 
 GRUPO FAMILIAR: algunos pacientes no tienen WhatsApp propio y están en el grupo familiar de un titular (buscar_paciente los muestra con "grupo familiar de …" y un familiar_id). Para coordinarles un turno pasá a preparar_mensaje_paciente el familiar_id y el teléfono del titular de esa misma línea: el mensaje le llega al titular y el sistema aclara para quién es el turno.
 
@@ -2098,6 +2196,18 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           console.log(`[admin-mia] ver_disponibilidad_rango — rango: ${rangoConsultado.fecha_desde} → ${rangoConsultado.fecha_hasta}`);
           const creds = credsCalendar(perfil);
           const horarios = { manana_desde: config.horario_manana_desde, manana_hasta: config.horario_manana_hasta, tarde_desde: config.horario_tarde_desde, tarde_hasta: config.horario_tarde_hasta };
+          if (input.horario && /^\d{1,2}:\d{2}$/.test(String(input.horario).trim()) && /^\d{4}-\d{2}-\d{2}$/.test(String(input.fecha_desde))) {
+            // Un horario puntual (por ejemplo, el que se liberó para alguien de la lista de espera)
+            const [hh, mm] = String(input.horario).trim().split(":");
+            const ini = `${input.fecha_desde}T${hh.padStart(2, "0")}:${mm}:00-03:00`;
+            const dur = parseInt(input.duracion_min) || 30;
+            const fuera = validarHorarioAtencion(ini, dur, horarios);
+            const libre = !fuera && new Date(ini) > new Date() && (await horariosLibres({ inicios: [ini], duracion_minutos: dur, creds })).length > 0;
+            result = libre
+              ? `Ese horario está LIBRE: • ${labelTurno(ini)} (${dur} min). Si es para ofrecérselo, usá esta única opción en preparar_mensaje_paciente.`
+              : `Ese horario NO está disponible (${fuera || (new Date(ini) <= new Date() ? "ya pasó" : "está ocupado")}). No lo ofrezcas.`;
+            throw Object.assign(new Error(result), { yaFormateado: true });
+          }
           let slots = await getAvailableSlotsInRange({ fecha_desde: input.fecha_desde, fecha_hasta: input.fecha_hasta, duracion_min: input.duracion_min || 30, max_slots: 8, horarios, creds });
           // Sin rango del doctor: avanzar de a 7 días hasta encontrar o cubrir 365 días
           if (!slots.length && input.sin_rango_explicito) {
@@ -2113,6 +2223,52 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
           }
           if (!slots.length) result = input.sin_rango_explicito ? "No hay turnos disponibles en los próximos 365 días." : "No hay turnos disponibles en ese rango.";
           else result = slots.map(s => `• ${s.label || s.fecha_hora}`).join("\n");
+        }
+        else if (name === "agregar_lista_espera") {
+          // Mismas validaciones que el envío: ficha de este consultorio y, si corresponde, familiar del titular
+          let ficha = null;
+          for (const tel of variantesTelefono(input.telefono)) {
+            const p = await db.getPatient(tel).catch(() => null);
+            if (p && String(p.consultorio_id || DEFAULT_CONSULTORIO_ID) === String(consultorio_id)) { ficha = p; break; }
+          }
+          if (!ficha) throw Object.assign(new Error(`Error: el teléfono ${input.telefono} no corresponde a ningún paciente registrado. No se anotó. Usá buscar_paciente y copiá el teléfono exacto.`), { yaFormateado: true });
+          let fam = null;
+          if (input.familiar_id) {
+            fam = await db.getFamiliar(parseInt(input.familiar_id)).catch(() => null);
+            if (!fam || !(await db.esTitularDe(fam.id, ficha.telefono))) throw Object.assign(new Error(`Error: el familiar_id ${input.familiar_id} no pertenece al grupo familiar de ${input.telefono}. No se anotó.`), { yaFormateado: true });
+          }
+          const ymd = /^\d{4}-\d{2}-\d{2}$/;
+          const hoy = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
+          const desde = String(input.fecha_desde || ""), hasta = String(input.fecha_hasta || input.fecha_desde || "");
+          if (!ymd.test(desde) || !ymd.test(hasta) || hasta < desde) throw Object.assign(new Error("Error: el rango de fechas no es válido (YYYY-MM-DD, y fecha_hasta no puede ser anterior a fecha_desde). No se anotó."), { yaFormateado: true });
+          if (hasta < hoy) throw Object.assign(new Error(`Error: ese rango ya pasó (hoy es ${hoy}). No se anotó.`), { yaFormateado: true });
+          const dur = parseInt(input.duracion_min) || 30;
+          const desdeEf = desde > hoy ? desde : hoy;
+          const horarios = HORARIOS_CFG(config);
+          // Primero: ¿hay lugar?
+          if (!input.aunque_haya_lugar) {
+            const libres = await getAvailableSlotsInRange({ fecha_desde: desdeEf, fecha_hasta: hasta, duracion_min: dur, max_slots: 6, horarios, creds: credsCalendar(perfil) });
+            if (libres.length) {
+              result = `HAY LUGAR — NO se anotó en la lista de espera. Horarios libres entre el ${desdeEf} y el ${hasta} (${dur} min):\n${libres.map(sl => `• ${labelTurno(sl.inicio)}`).join("\n")}\nDecile al doctor estos horarios y preguntale si se los mandás al paciente o si igual lo anotás en la lista. No hagas nada hasta que conteste.`;
+              throw Object.assign(new Error(result), { yaFormateado: true });
+            }
+          }
+          const nombre = fam ? fam.nombre : (ficha.nombre || ficha.telefono);
+          const entrada = await db.agregarListaEspera({ consultorio_id, telefono: ficha.telefono, familiar_id: fam?.id || null, nombre, motivo: input.motivo, duracion_min: dur, fecha_desde: desde, fecha_hasta: hasta, nota: input.nota, creado_por: senderUser?.nombre || senderUser?.email || "doctor" });
+          telefonoPaciente = ficha.telefono;
+          console.log(`[lista-espera] ${entrada.actualizada ? "actualizada" : "alta"} ${entrada.id}: ${nombre} ${desde} → ${hasta} (${input.motivo}, ${dur} min)${input.aunque_haya_lugar ? " — aunque había lugar" : ""}`);
+          result = `✓ ${nombre} ${entrada.actualizada ? "ya estaba en la lista de espera: se actualizó" : "quedó en lista de espera"} para ${input.motivo} (${dur} min) entre el ${desde} y el ${hasta}${input.nota ? ` (${input.nota})` : ""}. Al paciente no se le envió nada. Si otro paciente cancela un turno en ese rango, se le avisa al equipo para ofrecérselo.`;
+        }
+        else if (name === "ver_lista_espera") {
+          const lista = await db.getListaEspera(consultorio_id);
+          const hoy = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
+          result = lista.length
+            ? lista.map(e => `• id ${e.id}: ${e.nombre || e.telefono}${e.familiar_id ? ` (grupo familiar de ${e.titular_nombre || e.telefono})` : ""} — ${e.motivo || "turno"} (${e.duracion_min} min) — del ${e.fecha_desde} al ${e.fecha_hasta}${e.nota ? ` — ${e.nota}` : ""}${e.fecha_hasta < hoy ? " — VENCIDO" : ""}${e.hueco_label && new Date(e.hueco_inicio) > new Date() ? ` — se liberó ${e.hueco_label}` : ""}`).join("\n")
+            : "No hay nadie en lista de espera.";
+        }
+        else if (name === "quitar_lista_espera") {
+          const q = await db.quitarListaEspera(parseInt(input.id), consultorio_id, `quitado por ${senderUser?.nombre || senderUser?.email || "el equipo"}`);
+          result = q ? `✓ ${q.nombre || q.telefono} salió de la lista de espera.` : `Error: no hay ninguna entrada activa con id ${input.id}. Usá ver_lista_espera.`;
         }
         else if (name === "preparar_mensaje_paciente") {
           const { opciones, mensaje: msgPaciente } = input;
@@ -2222,6 +2378,30 @@ app.post("/admin/mia-chat", authMiddleware, async (req, res) => {
     console.error("[admin/mia-chat]", err);
     res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+// Lista de espera (panel): activas y cerradas de los últimos 30 días. Se verifica si el último hueco sigue libre.
+app.get("/admin/lista-espera", authMiddleware, async (req, res) => {
+  try {
+    const consultorio_id = consultorioDe(req);
+    const lista = await db.getListaEspera(consultorio_id, { conCerradas: true });
+    const conHueco = lista.filter(e => e.estado === "esperando" && e.hueco_inicio && new Date(e.hueco_inicio) > new Date());
+    if (conHueco.length) {
+      try {
+        const creds = credsCalendar(await getPerfilActivo(consultorio_id));
+        for (const e of conHueco) e.hueco_libre = (await horariosLibres({ inicios: [new Date(e.hueco_inicio).toISOString()], duracion_minutos: e.duracion_min || 30, creds })).length > 0;
+      } catch (err) { console.error("[lista-espera] no se pudo verificar el hueco:", err.message); }
+    }
+    res.json(lista);
+  } catch (err) { console.error("[GET /admin/lista-espera]", err.message); res.status(500).json({ error: err.message }); }
+});
+
+app.post("/admin/lista-espera/:id/quitar", authMiddleware, async (req, res) => {
+  try {
+    const q = await db.quitarListaEspera(parseInt(req.params.id), consultorioDe(req), `quitado desde el panel por ${req.user.email}`);
+    if (!q) return res.status(404).json({ ok: false, error: "Esa entrada ya no está en la lista" });
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
 });
 
 app.get("/admin/coordinaciones", authMiddleware, async (req, res) => {

@@ -367,6 +367,32 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_admin_mia_log_created ON admin_mia_log(created_at DESC);
   `).catch(e => console.log("[db] migracion admin_mia_log:", e.message));
 
+  // Lista de espera: pacientes que quieren un turno en un rango de fechas sin lugar.
+  // Cuando un paciente cancela, se avisa al equipo si alguien de la lista entra en ese hueco.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS lista_espera (
+      id              SERIAL PRIMARY KEY,
+      consultorio_id  INTEGER,
+      telefono        TEXT NOT NULL REFERENCES patients(telefono) ON DELETE CASCADE,
+      familiar_id     INTEGER REFERENCES familiares(id) ON DELETE CASCADE,
+      nombre          TEXT,
+      motivo          TEXT,
+      duracion_min    INTEGER DEFAULT 30,
+      fecha_desde     TEXT NOT NULL,
+      fecha_hasta     TEXT NOT NULL,
+      nota            TEXT,
+      estado          TEXT DEFAULT 'esperando',
+      creado_por      TEXT,
+      cerrado_detalle TEXT,
+      hueco_inicio    TIMESTAMPTZ,
+      hueco_label     TEXT,
+      hueco_at        TIMESTAMPTZ,
+      created_at      TIMESTAMPTZ DEFAULT NOW(),
+      updated_at      TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_lista_espera_estado ON lista_espera(consultorio_id, estado);
+  `).catch(e => console.log("[db] migracion lista_espera:", e.message));
+
   await migrarEnvAPerfil().catch(e => console.log("[migration] error:", e.message));
 
   console.log("[db] tablas listas (PostgreSQL)");
@@ -710,8 +736,78 @@ async function registrarTurno({ consultorio_id, event_id, telefono, nombre, prac
   );
   if (rows[0] && conEvento) {
     await pool.query("INSERT INTO turno_eventos (turno_id, tipo, detalle) VALUES ($1, 'agendado', $2)", [rows[0].id, detalle || null]);
+    // Si la persona estaba en lista de espera, al agendar un turno nuevo sale de la lista
+    if (telefono && new Date(inicio) > new Date()) {
+      await cerrarListaEsperaPorTurno({ consultorio_id, telefono, familiar_id, inicio })
+        .catch(e => console.error("[lista-espera] error cerrando por turno:", e.message));
+    }
   }
   return rows[0] || null;
+}
+
+// ─── Lista de espera ──────────────────────────────────────────
+const fechaHoraAR = d => new Date(d).toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "short", day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+
+async function cerrarListaEsperaPorTurno({ consultorio_id, telefono, familiar_id, inicio }) {
+  const { rows } = await pool.query(
+    `UPDATE lista_espera SET estado = 'agendado', cerrado_detalle = $4, updated_at = NOW()
+     WHERE estado = 'esperando' AND COALESCE(consultorio_id, 1) = COALESCE($1, 1) AND telefono = $2 AND familiar_id IS NOT DISTINCT FROM $3
+     RETURNING id`,
+    [consultorio_id || null, telefono, familiar_id || null, `agendó turno para el ${fechaHoraAR(inicio)}`]);
+  if (rows.length) console.log(`[lista-espera] ${telefono}${familiar_id ? ` (familiar ${familiar_id})` : ""} agendó: sale de la lista (${rows.map(r => r.id).join(", ")})`);
+  return rows.length;
+}
+
+// Alta en la lista. Una sola entrada activa por persona: si ya estaba, se actualiza (rango, motivo, nota).
+async function agregarListaEspera({ consultorio_id, telefono, familiar_id = null, nombre, motivo, duracion_min, fecha_desde, fecha_hasta, nota, creado_por }) {
+  const vals = [consultorio_id || null, telefono, familiar_id || null, nombre || null, motivo || null, parseInt(duracion_min) || 30, fecha_desde, fecha_hasta, nota || null, creado_por || null];
+  const { rows: prev } = await pool.query(
+    `UPDATE lista_espera SET nombre = $4, motivo = $5, duracion_min = $6, fecha_desde = $7, fecha_hasta = $8, nota = $9, creado_por = $10,
+            hueco_inicio = NULL, hueco_label = NULL, hueco_at = NULL, updated_at = NOW()
+     WHERE estado = 'esperando' AND COALESCE(consultorio_id, 1) = COALESCE($1, 1) AND telefono = $2 AND familiar_id IS NOT DISTINCT FROM $3
+     RETURNING *`, vals);
+  if (prev.length) return { ...prev[0], actualizada: true };
+  const { rows } = await pool.query(
+    `INSERT INTO lista_espera (consultorio_id, telefono, familiar_id, nombre, motivo, duracion_min, fecha_desde, fecha_hasta, nota, creado_por)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`, vals);
+  return rows[0];
+}
+
+// Entradas de la lista (activas, y las cerradas de los últimos 30 días si se piden)
+async function getListaEspera(consultorio_id, { conCerradas = false } = {}) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT le.*, p.nombre AS titular_nombre FROM lista_espera le LEFT JOIN patients p ON p.telefono = le.telefono
+     WHERE COALESCE(le.consultorio_id, 1) = COALESCE($1, 1)
+       AND (le.estado = 'esperando' OR ($2 AND le.updated_at > NOW() - INTERVAL '30 days'))
+     ORDER BY (le.estado = 'esperando') DESC, le.fecha_desde, le.created_at`, [consultorio_id || null, conCerradas]);
+  return rows;
+}
+
+// Activas cuyo rango incluye la fecha (YYYY-MM-DD, hora AR), por orden de llegada
+async function getListaEsperaParaFecha(consultorio_id, ymd) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT * FROM lista_espera WHERE estado = 'esperando' AND COALESCE(consultorio_id, 1) = COALESCE($1, 1)
+       AND fecha_desde <= $2 AND fecha_hasta >= $2 ORDER BY created_at`, [consultorio_id || null, ymd]);
+  return rows;
+}
+
+async function quitarListaEspera(id, consultorio_id, detalle) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    `UPDATE lista_espera SET estado = 'quitado', cerrado_detalle = $3, updated_at = NOW()
+     WHERE id = $1 AND COALESCE(consultorio_id, 1) = COALESCE($2, 1) AND estado = 'esperando' RETURNING *`,
+    [id, consultorio_id || null, detalle || null]);
+  return rows[0] || null;
+}
+
+// Guarda el último hueco que se liberó para cada entrada (lo muestra el panel)
+async function marcarHuecoListaEspera(huecos) {
+  for (const h of huecos) {
+    await pool.query("UPDATE lista_espera SET hueco_inicio = $2, hueco_label = $3, hueco_at = NOW(), updated_at = NOW() WHERE id = $1 AND estado = 'esperando'",
+      [h.id, h.inicio, h.label]);
+  }
 }
 
 // Cambia el estado de un turno y deja el cambio en el historial
@@ -1023,6 +1119,7 @@ async function deletePatientCascade(telefono, consultorio_id) {
     await client.query("DELETE FROM messages       WHERE telefono = $1", [telefono]);
     await client.query("DELETE FROM claude_history WHERE telefono = $1", [telefono]);
     await client.query("DELETE FROM pending_tasks  WHERE telefono = $1", [telefono]);
+    await client.query("DELETE FROM lista_espera   WHERE telefono = $1", [telefono]);
     await client.query("DELETE FROM familiar_titulares WHERE telefono_titular = $1", [telefono]);
     await client.query("DELETE FROM familiares f WHERE NOT EXISTS (SELECT 1 FROM familiar_titulares l WHERE l.familiar_id = f.id)");
     await client.query("DELETE FROM patients       WHERE telefono = $1", [telefono]);
@@ -1103,6 +1200,7 @@ async function updatePatientFull(oldTelefono, { nombre, telefono: newTelefono, o
       await client.query("UPDATE claude_history SET telefono = $1 WHERE telefono = $2", [tel, oldTelefono]);
       await client.query("UPDATE familiar_titulares SET telefono_titular = $1 WHERE telefono_titular = $2", [tel, oldTelefono]);
       await client.query("UPDATE familiares SET telefono_titular = $1 WHERE telefono_titular = $2", [tel, oldTelefono]);
+      await client.query("UPDATE lista_espera SET telefono = $1 WHERE telefono = $2", [tel, oldTelefono]);
       await client.query("DELETE FROM patients WHERE telefono = $1", [oldTelefono]);
       await client.query("COMMIT");
       const { rows } = await pool.query("SELECT * FROM patients WHERE telefono = $1", [tel]);
@@ -1487,7 +1585,9 @@ module.exports = {
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos
   registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado, getTurnosConfirmadosReRecordados,
-  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getTurnosPorEventos, getNovedadesDelDia,
+  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getTurnosPorEventos,
+  // lista de espera
+  agregarListaEspera, getListaEspera, getListaEsperaParaFecha, quitarListaEspera, marcarHuecoListaEspera, cerrarListaEsperaPorTurno, getNovedadesDelDia,
   // grupo familiar
   getFamiliares, getFamiliar, addFamiliar, updateFamiliar, deleteFamiliar, getGruposFamiliares, searchFamiliares,
   getFamiliarPorDni, getTitularesDeFamiliar, esTitularDe, vincularFamiliar, desvincularFamiliar,
