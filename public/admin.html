@@ -3362,7 +3362,8 @@
         `<span class="dash-badge" style="background:#1f2c34;color:#aebac1">Lista de espera</span>
          <div class="dash-nombre" style="white-space:normal">${escHtml(e.nombre || e.telefono)} <small>· ${escHtml(e.motivo || "turno")} · ${_leRango(e)}</small></div>
          <span class="dash-badge" style="background:${bg};color:${fg}">${escHtml(txt)}</span>
-         ${_leHueco(e) ? `<button class="dash-btn verde" ${_leBtnDatos(e)} onclick="ofrecerHueco(this)">Ofrecer</button>` : ""}`,
+         ${_leHueco(e) ? `<button class="dash-btn verde" ${_leBtnDatos(e)} onclick="ofrecerHueco(this)">Ofrecer</button>` : ""}
+         <button class="dash-btn" ${_leBtnDatos(e)} onclick="quitarDeListaEspera(this)">Quitar de la lista</button>`,
         descartar: _leHueco(e) ? `data-tipo="hueco" data-id="${e.id}" data-inicio="${nom(e.disponible.inicio)}" data-hueco="${nom(e.disponible.label)}" data-nombre="${nom(e.nombre || e.telefono)}"` : null });
       });
       (tasks || []).forEach(t => items.push({ orden: 0, tel: t.telefono, html:

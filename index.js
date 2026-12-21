@@ -1118,7 +1118,7 @@ ${importanteCtx}`;
   let cancelacionFalsa = false, faltaNombre = [];
   // "Rafa" y "Rafael" cuentan como el mismo nombre
   const nombraA = (txt, nombre) => { const t = tokensNombre(txt); return tokensNombre(nombre).slice(0, 1).every(x => t.some(w => w.startsWith(x) || x.startsWith(w))); };
-  let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false, turnoExistente = null;
+  let finalText = "", reescrito = false, afirmaTurno = false, turnoFalso = false, turnoExistente = null, casoTurnoExistente = false;
   let idxReintento = -1; // mensajes internos del reintento, que no se guardan en el historial
 
   // Ronda 0: respuesta normal. Ronda 1 (solo si confirmó sin agendar): se le pide que agende.
@@ -1259,6 +1259,30 @@ ${importanteCtx}`;
     continue;
   }
 
+  // Habla de un turno que "ya tiene" sin haberlo consultado (por ejemplo, de una conversación vieja): se consultan
+  // los turnos reales y se le pasan para que corrija antes de responder
+  // (Si está reservando —buscó u ofreció horarios—, sigue el control de siempre: "agendá antes de confirmar")
+  if (turnoFalso && ronda === 0 && intentosAgendar === 0 && !consultoTurnos && !enReserva) {
+    casoTurnoExistente = true;
+    let reales = null;
+    try { reales = await turnosVisibles(telefono, credsCalendar(perfil)); } catch (e) { console.error("[agent] no se pudieron consultar los turnos:", e.message); }
+    console.warn(`[agent] mencionó un turno sin consultarlo — se le pasan los turnos reales (${reales ? reales.length : "error"}) | ${telefono}: "${finalText.slice(0, 200)}"`);
+    if (reales?.length) { consultoTurnos = true; turnosMostrados.set(telefono, Date.now()); }
+    const lista = reales === null
+      ? "No se pudieron consultar. Llamá a get_patient_appointments antes de mencionar cualquier turno."
+      : reales.length ? reales.map(t => `• ${t.label}${t.paciente ? ` (${t.paciente})` : ""} — event_id ${t.event_id}`).join("\n") : "NO TIENE NINGÚN TURNO FUTURO.";
+    idxReintento = claudeHistory.length;
+    claudeHistory.push({ role: "assistant", content: response.content });
+    claudeHistory.push({ role: "user", content: `[sistema, el paciente no ve este mensaje] Le dijiste al paciente que tiene un turno agendado o confirmado, pero en este mensaje no agendaste ni consultaste ningún turno: la conversación anterior puede estar desactualizada (el consultorio pudo cancelarlo). Sus turnos reales, recién consultados en el calendario:\n${lista}\nReescribí tu respuesta con esta información: no menciones ningún turno que no esté en esta lista. Si el paciente ya eligió y confirmó un horario nuevo, llamá ahora a create_appointment con ese horario. Si pidió un turno nuevo y todavía no eligió, buscá disponibilidad con check_availability y ofrecele horarios.` });
+    response = await anthropic.messages.create({
+      model: claudeModel, max_tokens: 1024,
+      system: getSystemPrompt(cfg, practicas, coberturas, await contextoPaciente(), nombreConsultorio) + pendingCtx,
+      tools: TOOLS, messages: claudeHistory,
+    });
+    console.log(`[agent] (reintento turno existente) stop_reason=${response.stop_reason} | tools_called=${response.content.filter(b=>b.type==="tool_use").map(b=>b.name).join(",") || "ninguno"}`);
+    continue;
+  }
+
   // Primera vez: antes de responderle al paciente, se le pide al modelo que agende de verdad
   if (turnoFalso && ronda === 0) {
     console.warn(`[agent] confirmó sin agendar (intentos=${intentosAgendar}) — se le pide que agende antes de responder | ${telefono}: "${finalText.slice(0, 200)}"`);
@@ -1304,10 +1328,14 @@ ${importanteCtx}`;
   if (afirmaTurno && !turnoFalso) console.warn(`[agent] posible confirmación sin agendar (no bloqueada) — ${telefono}: "${finalText.slice(0, 120)}"`);
   if (turnoFalso) {
     console.error(`[agent] CONFIRMACIÓN FALSA BLOQUEADA — ${telefono} | intentos=${intentosAgendar} creados=0 | texto: "${finalText.slice(0, 160)}"`);
-    finalText = "Disculpá, tuve un problema técnico y no pude dejar el turno agendado. Ya le avisé al consultorio para que te lo confirme a la brevedad.";
+    finalText = casoTurnoExistente
+      ? "Disculpá, tuve un problema técnico y no pude revisar tus turnos. Ya le avisé al consultorio para que te contacte a la brevedad."
+      : "Disculpá, tuve un problema técnico y no pude dejar el turno agendado. Ya le avisé al consultorio para que te lo confirme a la brevedad.";
     await db.setPatientAlerta(telefono, true).catch(() => {});
     const nombre = (await db.getPatient(telefono).catch(() => null))?.nombre || telefono;
-    const aviso = `⚠ Mía no pudo agendar el turno de ${nombre} (${telefono}). Revisá la conversación en el panel y agendalo a mano.`;
+    const aviso = casoTurnoExistente
+      ? `⚠ Mía no pudo revisar los turnos de ${nombre} (${telefono}). Revisá la conversación en el panel.`
+      : `⚠ Mía no pudo agendar el turno de ${nombre} (${telefono}). Revisá la conversación en el panel y agendalo a mano.`;
     const equipo = await db.getUsersByConsultorio(consultorio_id).catch(() => []);
     for (const m of equipo) {
       if (m.telefono) await sendWhatsAppMessage(m.telefono, aviso, perfil).catch(e => console.error(`[aviso-equipo] error con ${m.telefono}:`, e.message));
@@ -1952,6 +1980,11 @@ app.delete("/appointments/:eventId", authMiddleware, async (req, res) => {
     await cancelAppointment({ event_id: req.params.eventId, creds: credsCalendar(perfil) });
     console.log(`[turnos] evento ${req.params.eventId} eliminado por ${req.user.email}`);
     const borradoReg = await db.cambiarEstadoTurno(req.params.eventId, "cancelado", `eliminado desde el panel por ${req.user.email}`).catch(() => null);
+    const telBorrado = borradoReg?.telefono || evento?.telefono;
+    if (evento?.inicio && telBorrado) {
+      const de = borradoReg?.familiar_id && borradoReg?.nombre ? ` de ${borradoReg.nombre}` : "";
+      await notaHistorialMia(telBorrado, `El consultorio eliminó el turno${de} del ${labelTurno(evento.inicio)}. Ese turno ya NO existe.`).catch(e => console.error("[turnos] nota en historial:", e.message));
+    }
     // Si ocupaba el horario (no era un ACA ni un evento "Disponible"), puede servirle a alguien de la lista de espera
     if (evento?.ocupaba) revisarListaEsperaSinEsperar({ consultorio_id: consultorioDe(req), perfil, inicio: evento.inicio, duracion_min: borradoReg?.duracion_min || evento.duracion_min, excluir: { telefono: borradoReg?.telefono || evento.telefono, familiar_id: borradoReg?.familiar_id }, origen: "se eliminó desde el panel" });
     res.json({ ok: true });
@@ -2509,6 +2542,7 @@ app.post("/appointments/:eventId/asa", authMiddleware, async (req, res) => {
     // Primero Calendar: si falla, el registro no se toca y se puede reintentar
     await marcarASA({ event_id: turno.event_id, creds: credsCalendar(perfil) });
     await db.cambiarEstadoTurno(turno.event_id, "asa", `no asistió — marcado por ${sender?.nombre || req.user.email}`);
+    await notaHistorialMia(turno.telefono, `${turno.familiar_id && turno.nombre ? turno.nombre : "El paciente"} no asistió al turno del ${labelTurno(turno.inicio)} (quedó como ASA, ausente sin aviso). Ese turno ya pasó.`).catch(() => {});
     console.log(`[turnos] ${turno.event_id} (${turno.nombre}) marcado ASA por ${req.user.email}`);
     res.json({ ok: true });
   } catch (err) {
@@ -2751,6 +2785,7 @@ app.post("/appointments/block", authMiddleware, async (req, res) => {
     for (const p of afectados) {
       if (p.event_id) {
         await db.cambiarEstadoTurno(p.event_id, "cancelado", "cancelado por bloqueo de horario").catch(() => {});
+        if (p.telefono && p.inicio) await notaHistorialMia(p.telefono, `El consultorio canceló el turno${p.responsable && p.nombre ? ` de ${p.nombre}` : ""} del ${labelTurno(p.inicio)} por un bloqueo de agenda. Ese turno ya NO existe.`).catch(() => {});
         await cancelAppointment({ event_id: p.event_id, creds }).catch(e =>
           console.error(`[block] error cancelando evento ${p.event_id}:`, e.message)
         );
@@ -3147,6 +3182,15 @@ function cuandoTurno(inicio) {
 const horaTurno = inicio => new Date(inicio).toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour: "2-digit", minute: "2-digit", hour12: false }) + " hs";
 
 // Deja un intercambio en el historial de Mía respetando la alternancia usuario/asistente
+// Deja asentado en la memoria de Mía un cambio que hizo el consultorio (el paciente no lo ve).
+// Solo si ya hay conversación: así Mía no sigue dando por existente un turno que ya no está.
+async function notaHistorialMia(telefono, nota) {
+  if (!telefono) return;
+  const hist = await db.getClaudeHistory(telefono).catch(() => null);
+  if (!hist?.length) return;
+  await agregarAlHistorialMia(telefono, `[sistema, el paciente no ve este mensaje] ${nota}`, "(Entendido.)");
+}
+
 async function agregarAlHistorialMia(telefono, textoUsuario, textoAsistente) {
   const hist = await db.getClaudeHistory(telefono).catch(() => []) || [];
   const ultimo = hist[hist.length - 1];

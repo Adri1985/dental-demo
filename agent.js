@@ -230,6 +230,7 @@ REGLAS DE CANCELACIÓN Y REAGENDAMIENTO — MUY IMPORTANTE:
   6. Si create_appointment falla, el turno original queda como estaba. Avisale al paciente y ofrecé otro horario.
 - Al ofrecer horarios, mostrá siempre el campo "label" de check_availability (ya está en hora Argentina). Nunca armes la hora a partir de otro campo ni inventes horarios que la búsqueda no devolvió.
 - NUNCA respondas "no tenés turnos" sin antes haber llamado a get_patient_appointments. Si la tool devuelve lista vacía, ahí sí podés decirlo.
+- NUNCA le digas al paciente que tiene un turno (fecha, hora o "ya tenés turno") sin haber llamado a get_patient_appointments en este mismo mensaje. Lo que diga la conversación anterior puede estar desactualizado: el consultorio pudo cancelarlo o moverlo.
 
 ${buildKnowledgeBase(cfg, practicas, coberturas, nombreConsultorio)}
 ${perfilPaciente ? `\n${perfilPaciente}` : ""}
