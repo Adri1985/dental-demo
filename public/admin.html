@@ -3353,6 +3353,7 @@
     try {
       const [pacs, tasks, espera] = await Promise.all([_dashGet(`/patients`), _dashGet(`/admin/pending-tasks`).catch(() => []), _dashGet(`/admin/lista-espera`).catch(() => [])]);
       const items = [];
+      const nom = x => encodeURIComponent(x || "");
       _leData = espera || [];
       // Lista de espera: siempre visible; "Ofrecer" solo cuando se liberó un turno que le sirve
       (espera || []).filter(e => e.estado === "esperando").forEach(e => {
@@ -3361,25 +3362,30 @@
         `<span class="dash-badge" style="background:#1f2c34;color:#aebac1">Lista de espera</span>
          <div class="dash-nombre" style="white-space:normal">${escHtml(e.nombre || e.telefono)} <small>· ${escHtml(e.motivo || "turno")} · ${_leRango(e)}</small></div>
          <span class="dash-badge" style="background:${bg};color:${fg}">${escHtml(txt)}</span>
-         ${_leHueco(e) ? `<button class="dash-btn verde" ${_leBtnDatos(e)} onclick="ofrecerHueco(this)">Ofrecer</button>` : ""}` });
+         ${_leHueco(e) ? `<button class="dash-btn verde" ${_leBtnDatos(e)} onclick="ofrecerHueco(this)">Ofrecer</button>` : ""}`,
+        descartar: _leHueco(e) ? `data-tipo="hueco" data-id="${e.id}" data-inicio="${nom(e.disponible.inicio)}" data-hueco="${nom(e.disponible.label)}" data-nombre="${nom(e.nombre || e.telefono)}"` : null });
       });
       (tasks || []).forEach(t => items.push({ orden: 0, tel: t.telefono, html:
         `<span class="dash-badge" style="background:#3a2a0a;color:#f5c842">Coordinación</span>
          <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)} <small>· no pudo en las fechas ofrecidas${t.motivo ? ` (${escHtml(t.motivo)})` : ""}</small></div>
-         <button class="dash-btn" onclick="dashAbrirMia()">Abrir Mía</button>` }));
-      (pacs || []).filter(p => p.modo === "humano").forEach(p => items.push({ orden: 1, tel: p.telefono, html:
+         <button class="dash-btn" onclick="dashAbrirMia()">Abrir Mía</button>`,
+        descartar: `data-tipo="coordinacion" data-id="${t.id}" data-nombre="${nom(t.nombre_paciente || t.telefono)}"` }));
+      (pacs || []).filter(p => p.modo === "humano" && !_dashOculto(p)).forEach(p => items.push({ orden: 1, tel: p.telefono, html:
         `<span class="dash-badge" style="background:#4a1a1a;color:#ff8080">Esperando intervención</span>
-         <div class="dash-nombre">${escHtml(p.nombre || p.telefono)}</div>` }));
+         <div class="dash-nombre">${escHtml(p.nombre || p.telefono)}</div>`,
+        descartar: `data-tipo="humano" data-tel="${nom(p.telefono)}" data-ts="${nom(p.updated_at)}" data-nombre="${nom(p.nombre || p.telefono)}"` }));
       (pacs || []).filter(p => p.en_alerta && p.modo !== "humano").forEach(p => items.push({ orden: 2, tel: p.telefono, html:
         `<span class="dash-badge" style="background:#4a3a10;color:#ffd166">⚠ Alerta</span>
-         <div class="dash-nombre">${escHtml(p.nombre || p.telefono)}</div>` }));
+         <div class="dash-nombre">${escHtml(p.nombre || p.telefono)}</div>`,
+        descartar: `data-tipo="alerta" data-tel="${nom(p.telefono)}" data-nombre="${nom(p.nombre || p.telefono)}"` }));
       // El contador no suma a los que solo están "En espera" (no hay nada que hacer todavía)
       const nAccion = items.filter(i => i.accion !== false).length;
       badge.style.display = nAccion ? "" : "none";
       badge.textContent = nAccion;
       if (!items.length) { cont.innerHTML = '<div class="dash-vacio">✅ Todo al día. No hay nada esperando tu intervención.</div>'; return; }
       cont.innerHTML = items.sort((a, b) => a.orden - b.orden).map(i => `<div class="dash-row">${i.html}
-        <button class="dash-btn" data-tel="${encodeURIComponent(i.tel)}" onclick="dashAbrirChat(this)">Ver chat</button></div>`).join("");
+        <button class="dash-btn" data-tel="${encodeURIComponent(i.tel)}" onclick="dashAbrirChat(this)">Ver chat</button>
+        ${i.descartar ? `<button class="dash-btn" title="Descartar" ${i.descartar} onclick="dashDescartar(this)">Descartar</button>` : ""}</div>`).join("");
     } catch (e) { cont.innerHTML = _dashErr(e); }
   }
 
@@ -3388,6 +3394,36 @@
     setView("chats");
     if (patients.some(p => p.telefono === tel)) selectPatient(tel);
     else showToast("No se encontró la conversación");
+  }
+  // "Esperando intervención" descartado: se oculta en este navegador hasta que haya un mensaje nuevo en esa conversación
+  const _dashOculto = p => { try { return JSON.parse(localStorage.getItem("dash_descartados") || "{}")[p.telefono] === p.updated_at; } catch { return false; } };
+  async function dashDescartar(btn) {
+    const d = k => decodeURIComponent(btn.dataset[k] || "");
+    const nombre = d("nombre");
+    const post = (url, body) => fetch(`${API}${url}`, { method: "POST", headers: { ...authH(), "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    try {
+      if (btn.dataset.tipo === "coordinacion") {
+        if (!confirm(`¿Descartar la coordinación de ${nombre}?\n\nSe cierra: Mía deja de coordinar ese turno con el paciente. Al paciente no le llega nada.`)) return;
+        btn.disabled = true;
+        if (!(await post(`/admin/pending-tasks/${btn.dataset.id}/dismiss`)).ok) throw new Error();
+        checkPendingTasks();
+      } else if (btn.dataset.tipo === "alerta") {
+        btn.disabled = true;
+        if (!(await post(`/admin/alerta/${encodeURIComponent(d("tel"))}/clear`)).ok) throw new Error();
+        loadPatients();
+      } else if (btn.dataset.tipo === "humano") {
+        if (!confirm(`¿Ocultar a ${nombre} de "Requiere tu atención"?\n\nLa conversación sigue pausada (Mía no responde). Vuelve a aparecer si el paciente escribe de nuevo.`)) return;
+        const m = JSON.parse(localStorage.getItem("dash_descartados") || "{}");
+        m[d("tel")] = d("ts");
+        localStorage.setItem("dash_descartados", JSON.stringify(m));
+      } else if (btn.dataset.tipo === "hueco") {
+        if (!confirm(`¿No ofrecerle a ${nombre} el turno del ${d("hueco")}?\n\nSigue en lista de espera; ese horario no se le vuelve a mostrar.`)) return;
+        btn.disabled = true;
+        if (!(await post(`/admin/lista-espera/${btn.dataset.id}/descartar`, { inicio: d("inicio") })).ok) throw new Error();
+      }
+      showToast("Descartado");
+      dashAtencion();
+    } catch { showToast("No se pudo descartar"); btn.disabled = false; }
   }
   function dashAbrirMia() { if (!_miaAbierto) toggleMiaChat(); }
 

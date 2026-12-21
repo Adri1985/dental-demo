@@ -2423,6 +2423,17 @@ app.get("/admin/lista-espera", authMiddleware, async (req, res) => {
   } catch (err) { console.error("[GET /admin/lista-espera]", err.message); res.status(500).json({ error: err.message }); }
 });
 
+app.post("/admin/lista-espera/:id/descartar", authMiddleware, async (req, res) => {
+  try {
+    const inicio = req.body?.inicio;
+    if (!inicio || isNaN(new Date(inicio))) return res.status(400).json({ ok: false, error: "Falta el horario" });
+    const r = await db.descartarHuecoListaEspera(parseInt(req.params.id), consultorioDe(req), inicio);
+    if (!r) return res.status(404).json({ ok: false, error: "Esa entrada ya no está en la lista" });
+    console.log(`[lista-espera] ${req.params.id}: ${req.user.email} descartó ofrecer ${inicio}`);
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
+});
+
 app.post("/admin/lista-espera/:id/quitar", authMiddleware, async (req, res) => {
   try {
     const q = await db.quitarListaEspera(parseInt(req.params.id), consultorioDe(req), `quitado desde el panel por ${req.user.email}`);

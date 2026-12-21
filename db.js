@@ -804,6 +804,16 @@ async function quitarListaEspera(id, consultorio_id, detalle) {
   return rows[0] || null;
 }
 
+// El equipo descartó ofrecerle ese horario: pasa a contarse como "ya estaba libre" (no se vuelve a mostrar)
+async function descartarHuecoListaEspera(id, consultorio_id, inicio) {
+  if (!USE_DB) return null;
+  const { rows } = await pool.query(
+    `UPDATE lista_espera SET libres_al_anotar = COALESCE(libres_al_anotar, '[]'::jsonb) || to_jsonb($3::text), updated_at = NOW()
+     WHERE id = $1 AND COALESCE(consultorio_id, 1) = COALESCE($2, 1) AND estado = 'esperando' RETURNING id`,
+    [id, consultorio_id || null, new Date(inicio).toISOString()]);
+  return rows[0] || null;
+}
+
 // Guarda el último hueco que se liberó para cada entrada (lo muestra el panel)
 async function marcarHuecoListaEspera(huecos) {
   for (const h of huecos) {
@@ -1589,7 +1599,7 @@ module.exports = {
   registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado, getTurnosConfirmadosReRecordados,
   registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getTurnosPorEventos,
   // lista de espera
-  agregarListaEspera, getListaEspera, getListaEsperaParaFecha, quitarListaEspera, marcarHuecoListaEspera, cerrarListaEsperaPorTurno, getNovedadesDelDia,
+  agregarListaEspera, getListaEspera, getListaEsperaParaFecha, quitarListaEspera, marcarHuecoListaEspera, descartarHuecoListaEspera, cerrarListaEsperaPorTurno, getNovedadesDelDia,
   // grupo familiar
   getFamiliares, getFamiliar, addFamiliar, updateFamiliar, deleteFamiliar, getGruposFamiliares, searchFamiliares,
   getFamiliarPorDni, getTitularesDeFamiliar, esTitularDe, vincularFamiliar, desvincularFamiliar,
