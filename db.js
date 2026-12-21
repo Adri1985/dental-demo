@@ -391,6 +391,7 @@ async function initDB() {
       updated_at      TIMESTAMPTZ DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_lista_espera_estado ON lista_espera(consultorio_id, estado);
+    ALTER TABLE lista_espera ADD COLUMN IF NOT EXISTS libres_al_anotar JSONB;
   `).catch(e => console.log("[db] migracion lista_espera:", e.message));
 
   await migrarEnvAPerfil().catch(e => console.log("[migration] error:", e.message));
@@ -759,17 +760,18 @@ async function cerrarListaEsperaPorTurno({ consultorio_id, telefono, familiar_id
 }
 
 // Alta en la lista. Una sola entrada activa por persona: si ya estaba, se actualiza (rango, motivo, nota).
-async function agregarListaEspera({ consultorio_id, telefono, familiar_id = null, nombre, motivo, duracion_min, fecha_desde, fecha_hasta, nota, creado_por }) {
-  const vals = [consultorio_id || null, telefono, familiar_id || null, nombre || null, motivo || null, parseInt(duracion_min) || 30, fecha_desde, fecha_hasta, nota || null, creado_por || null];
+// libres_al_anotar: horarios que ya estaban libres al anotarlo (no cuentan como "se liberó un turno")
+async function agregarListaEspera({ consultorio_id, telefono, familiar_id = null, nombre, motivo, duracion_min, fecha_desde, fecha_hasta, nota, creado_por, libres_al_anotar = [] }) {
+  const vals = [consultorio_id || null, telefono, familiar_id || null, nombre || null, motivo || null, parseInt(duracion_min) || 30, fecha_desde, fecha_hasta, nota || null, creado_por || null, JSON.stringify(libres_al_anotar || [])];
   const { rows: prev } = await pool.query(
     `UPDATE lista_espera SET nombre = $4, motivo = $5, duracion_min = $6, fecha_desde = $7, fecha_hasta = $8, nota = $9, creado_por = $10,
-            hueco_inicio = NULL, hueco_label = NULL, hueco_at = NULL, updated_at = NOW()
+            libres_al_anotar = $11, hueco_inicio = NULL, hueco_label = NULL, hueco_at = NULL, updated_at = NOW()
      WHERE estado = 'esperando' AND COALESCE(consultorio_id, 1) = COALESCE($1, 1) AND telefono = $2 AND familiar_id IS NOT DISTINCT FROM $3
      RETURNING *`, vals);
   if (prev.length) return { ...prev[0], actualizada: true };
   const { rows } = await pool.query(
-    `INSERT INTO lista_espera (consultorio_id, telefono, familiar_id, nombre, motivo, duracion_min, fecha_desde, fecha_hasta, nota, creado_por)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`, vals);
+    `INSERT INTO lista_espera (consultorio_id, telefono, familiar_id, nombre, motivo, duracion_min, fecha_desde, fecha_hasta, nota, creado_por, libres_al_anotar)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`, vals);
   return rows[0];
 }
 

@@ -423,8 +423,8 @@ function labelTurno(inicio) {
 const ymdDe = inicio => new Date(new Date(inicio).getTime() - 3 * 3600 * 1000).toISOString().slice(0, 10);
 const isoAR = ms => { const d = new Date(ms - 3 * 3600 * 1000); return `${d.toISOString().slice(0, 16)}:00-03:00`; };
 
-// Se liberó un turno (el paciente canceló, avisó ACA o lo movió): busca en la lista de espera quién entra en ese hueco
-// y le avisa al equipo, que decide a quién ofrecérselo. No le escribe a ningún paciente.
+// Se liberó un turno (el paciente canceló, avisó ACA o lo movió, o se borró desde el panel): busca en la lista
+// de espera quién entra en ese hueco y lo deja registrado. No le escribe a nadie.
 async function revisarListaEspera({ consultorio_id, perfil, inicio, duracion_min, excluir = {}, origen = "cancelación" }) {
   if (!db.pool || !inicio) return [];
   const ini = new Date(inicio);
@@ -453,15 +453,35 @@ async function revisarListaEspera({ consultorio_id, perfil, inicio, duracion_min
   }
   if (!candidatos.length) { console.log(`[lista-espera] hueco ${labelTurno(ini)}: ${entradas.length} en espera para ese día, ninguno entra`); return []; }
   await db.marcarHuecoListaEspera(candidatos.map(c => ({ id: c.entrada.id, inicio: c.inicio, label: c.label })));
-  const persona = c => c.entrada.nombre || c.entrada.telefono;
-  const lineas = candidatos.slice(0, 5).map((c, i) =>
-    `${i + 1}. ${persona(c)} — ${c.entrada.motivo || "turno"} (${c.entrada.duracion_min || 30} min) · ${c.label}${c.entrada.nota ? ` · ${c.entrada.nota}` : ""}`);
-  const primero = candidatos[0];
-  const texto = `🕐 Se liberó un turno (${origen}): ${labelTurno(ini)}.\nEn lista de espera para ese día:\n${lineas.join("\n")}${candidatos.length > 5 ? `\n…y ${candidatos.length - 5} más (ver panel → Coordinaciones)` : ""}\n\nPara ofrecérselo, decime: "ofrecele a ${persona(primero)} el turno del ${primero.label}".`;
-  await avisarEquipo(consultorio_id, texto, perfil);
-  console.log(`[lista-espera] hueco ${labelTurno(ini)} (${origen}): avisado al equipo — candidatos ${candidatos.map(c => `${c.entrada.id}:${persona(c)}`).join(", ")}`);
+  // Por ahora no se avisa por WhatsApp: el equipo lo ve en el panel (Inicio → Requiere tu atención)
+  console.log(`[lista-espera] hueco ${labelTurno(ini)} (${origen}): candidatos ${candidatos.map(c => `${c.entrada.id}:${c.entrada.nombre || c.entrada.telefono}`).join(", ")}`);
   return candidatos;
 }
+// Inicios posibles (cada 30 min, en horario de atención, desde dentro de 1 hora) en un rango de días. Máximo 62 días.
+function iniciosEnRango(desde, hasta, dur, cfg) {
+  const out = [], minimo = Date.now() + 60 * 60 * 1000;
+  let dia = desde;
+  for (let n = 0; dia <= hasta && n < 62; n++, dia = sumarDiasYMD(dia, 1)) {
+    for (let m = 6 * 60; m < 22 * 60; m += 30) {
+      const ini = `${dia}T${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}:00-03:00`;
+      if (new Date(ini).getTime() >= minimo && !validarHorarioAtencion(ini, dur, HORARIOS_CFG(cfg))) out.push(ini);
+    }
+  }
+  return out;
+}
+const claveInicio = i => new Date(i).toISOString();
+// Primer horario libre de una entrada de la lista que NO estaba libre cuando se la anotó (o sea, que se liberó después)
+async function turnoLiberadoPara(entrada, creds, cfg) {
+  const hoy = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
+  if (entrada.fecha_hasta < hoy) return null;
+  const dur = parseInt(entrada.duracion_min) || 30;
+  const yaLibres = new Set((entrada.libres_al_anotar || []).map(claveInicio));
+  const inicios = iniciosEnRango(entrada.fecha_desde > hoy ? entrada.fecha_desde : hoy, entrada.fecha_hasta, dur, cfg).filter(i => !yaLibres.has(claveInicio(i)));
+  if (!inicios.length) return null;
+  const libre = (await horariosLibres({ inicios, duracion_minutos: dur, creds }))[0];
+  return libre ? { inicio: libre, label: labelTurno(libre) } : null;
+}
+
 // En segundo plano: la respuesta al paciente no espera la búsqueda
 function revisarListaEsperaSinEsperar(args) {
   revisarListaEspera(args).catch(e => console.error("[lista-espera] error revisando hueco:", e.message));
@@ -2040,7 +2060,7 @@ const ADMIN_MIA_TOOLS = [
   },
   {
     name: "agregar_lista_espera",
-    description: "Pone a un paciente en lista de espera para un rango de fechas. ANTES de anotarlo, el sistema se fija si ya hay lugar en ese rango: si hay, NO lo anota y te devuelve los horarios libres. Cuando otro paciente cancela un turno dentro del rango, se le avisa al equipo para ofrecérselo. No le envía ningún mensaje al paciente.",
+    description: "Pone a un paciente en lista de espera para un rango de fechas. ANTES de anotarlo, el sistema se fija si ya hay lugar en ese rango: si hay, NO lo anota y te devuelve los horarios libres. Cuando se libera un turno dentro del rango, aparece en el panel para ofrecérselo. No le envía ningún mensaje al paciente.",
     input_schema: {
       type: "object",
       properties: {
@@ -2254,10 +2274,13 @@ async function runAdminMia({ mensaje, historia = [], senderUser, consultorio_id,
             }
           }
           const nombre = fam ? fam.nombre : (ficha.nombre || ficha.telefono);
-          const entrada = await db.agregarListaEspera({ consultorio_id, telefono: ficha.telefono, familiar_id: fam?.id || null, nombre, motivo: input.motivo, duracion_min: dur, fecha_desde: desde, fecha_hasta: hasta, nota: input.nota, creado_por: senderUser?.nombre || senderUser?.email || "doctor" });
+          // Lo que ya está libre ahora no cuenta después como "se liberó un turno"
+          const candidatos = iniciosEnRango(desdeEf, hasta, dur, config);
+          const libresAhora = candidatos.length ? await horariosLibres({ inicios: candidatos, duracion_minutos: dur, creds: credsCalendar(perfil) }) : [];
+          const entrada = await db.agregarListaEspera({ consultorio_id, telefono: ficha.telefono, familiar_id: fam?.id || null, nombre, motivo: input.motivo, duracion_min: dur, fecha_desde: desde, fecha_hasta: hasta, nota: input.nota, creado_por: senderUser?.nombre || senderUser?.email || "doctor", libres_al_anotar: libresAhora });
           telefonoPaciente = ficha.telefono;
           console.log(`[lista-espera] ${entrada.actualizada ? "actualizada" : "alta"} ${entrada.id}: ${nombre} ${desde} → ${hasta} (${input.motivo}, ${dur} min)${input.aunque_haya_lugar ? " — aunque había lugar" : ""}`);
-          result = `✓ ${nombre} ${entrada.actualizada ? "ya estaba en la lista de espera: se actualizó" : "quedó en lista de espera"} para ${input.motivo} (${dur} min) entre el ${desde} y el ${hasta}${input.nota ? ` (${input.nota})` : ""}. Al paciente no se le envió nada. Si otro paciente cancela un turno en ese rango, se le avisa al equipo para ofrecérselo.`;
+          result = `✓ ${nombre} ${entrada.actualizada ? "ya estaba en la lista de espera: se actualizó" : "quedó en lista de espera"} para ${input.motivo} (${dur} min) entre el ${desde} y el ${hasta}${input.nota ? ` (${input.nota})` : ""}. Al paciente no se le envió nada. Si se libera un turno en ese rango, aparece en el panel (Inicio → Requiere tu atención) para ofrecérselo.`;
         }
         else if (name === "ver_lista_espera") {
           const lista = await db.getListaEspera(consultorio_id);
@@ -2385,13 +2408,17 @@ app.get("/admin/lista-espera", authMiddleware, async (req, res) => {
   try {
     const consultorio_id = consultorioDe(req);
     const lista = await db.getListaEspera(consultorio_id, { conCerradas: true });
-    const conHueco = lista.filter(e => e.estado === "esperando" && e.hueco_inicio && new Date(e.hueco_inicio) > new Date());
-    if (conHueco.length) {
-      try {
-        const creds = credsCalendar(await getPerfilActivo(consultorio_id));
-        for (const e of conHueco) e.hueco_libre = (await horariosLibres({ inicios: [new Date(e.hueco_inicio).toISOString()], duracion_minutos: e.duracion_min || 30, creds })).length > 0;
-      } catch (err) { console.error("[lista-espera] no se pudo verificar el hueco:", err.message); }
+    // Estado en vivo: ¿se liberó un turno que le sirve? Cubre cualquier cancelación (también un borrado a mano en Calendar)
+    const activas = lista.filter(e => e.estado === "esperando");
+    if (activas.length) {
+      const [perfil, cfg] = await Promise.all([getPerfilActivo(consultorio_id), db.getConfig().catch(() => ({}))]);
+      const creds = credsCalendar(perfil);
+      await Promise.all(activas.map(async e => {
+        try { e.disponible = await turnoLiberadoPara(e, creds, cfg); }
+        catch (err) { e.disponible = null; e.error_calendar = true; console.error(`[lista-espera] no se pudo verificar ${e.id}:`, err.message); }
+      }));
     }
+    for (const e of lista) delete e.libres_al_anotar;
     res.json(lista);
   } catch (err) { console.error("[GET /admin/lista-espera]", err.message); res.status(500).json({ error: err.message }); }
 });

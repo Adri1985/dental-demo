@@ -674,10 +674,16 @@ async function horariosLibres({ inicios, duracion_minutos = 30, creds }) {
   const dur = (parseInt(duracion_minutos) || 30) * 60000;
   const min = new Date(Math.min(...lista.map(d => d.getTime())));
   const max = new Date(Math.max(...lista.map(d => d.getTime())) + dur);
-  const { data } = await calendar.events.list({
-    calendarId: CALENDAR_ID, timeMin: min.toISOString(), timeMax: max.toISOString(), singleEvents: true,
-  });
-  const eventos = (data.items || []).filter(ev => ev.transparency !== "transparent");
+  let items = [], pageToken;
+  do {
+    const { data } = await calendar.events.list({
+      calendarId: CALENDAR_ID, timeMin: min.toISOString(), timeMax: max.toISOString(), singleEvents: true, maxResults: 2500,
+      ...(pageToken ? { pageToken } : {}),
+    });
+    items = items.concat(data.items || []);
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  const eventos = items.filter(ev => ev.status !== "cancelled" && ev.transparency !== "transparent");
   return (inicios || []).filter(i => {
     const s = new Date(i);
     if (isNaN(s)) return false;
