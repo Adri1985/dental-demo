@@ -233,7 +233,11 @@
     .dash-card-body { flex: 1; overflow-y: auto; min-height: 0; }
     .dash-card-foot { padding: 8px 16px; border-top: 1px solid #2a3942; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
     .dash-row { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid #1f2c34; font-size: 13px; }
-    .dash-row.pasado { opacity: .5; }
+    .dash-row.pasado > :not(.btn-asa) { opacity: .5; }
+    .btn-asa { background: none; border: 1px solid #ff8080; color: #ff8080; border-radius: 20px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .btn-asa:hover { background: rgba(255,128,128,0.12); }
+    .btn-asa:disabled { opacity: .5; cursor: default; }
+    .dash-row .btn-asa { padding: 3px 10px; font-size: 11px; }
     .dash-row.proximo { background: #0f2a22; border-left: 3px solid #00a884; padding-left: 13px; }
     .dash-hora { font-weight: 700; color: #e9edef; min-width: 44px; }
     .dash-nombre { flex: 1; min-width: 0; color: #e9edef; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2765,7 +2769,7 @@
     sin_confirmar: { txt: "Sin confirmar",  bg: "#4a3a10", fg: "#ffd166" },
     confirmado:    { txt: "Confirmado",     bg: "#103d2e", fg: "#25d366" },
     aca:           { txt: "ACA — avisó que no viene", bg: "#3a3a3a", fg: "#c9d1d6" },
-    asa:           { txt: "ASA — no vino sin avisar", bg: "#4a1a1a", fg: "#ff8080" },
+    asa:           { txt: "ASA — ausente sin aviso", bg: "#4a1a1a", fg: "#ff8080" },
   };
   const NOV_TIPOS = {
     agendado: "📅 Turno nuevo", cancelado: "🗑 Cancelado", reprogramado: "🔁 Reprogramado",
@@ -2983,6 +2987,7 @@
             ${t.responsable ? `<div class="turno-tel">👪 Responsable: ${escHtml(t.responsable)}</div>` : ""}
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
               ${t.aca ? `<span style="background:#5c2b2b;color:#ffb4b4;padding:2px 10px;border-radius:10px;font-size:11px;font-weight:600">ACA · ausente con aviso</span>` : ""}
+              ${t.asa ? `<span style="background:#4a1a1a;color:#ff8080;padding:2px 10px;border-radius:10px;font-size:11px;font-weight:600">ASA · ausente sin aviso</span>` : ""}
               ${t.disponible
                 ? `<span title="En Google Calendar: Mostrar como Disponible — no ocupa el horario" style="background:#1f3b33;color:#7ee2b8;padding:2px 10px;border-radius:10px;font-size:11px">Disponible · no ocupa el horario</span>`
                 : `<span title="En Google Calendar: Mostrar como Ocupado — bloquea el horario" style="background:#3a3324;color:#f0c674;padding:2px 10px;border-radius:10px;font-size:11px">Ocupado · bloquea el horario</span>`}
@@ -2992,10 +2997,13 @@
           <div class="turno-actions">
             ${t.telefono && t.aca
               ? `<button class="btn-recordatorio" disabled title="El paciente avisó que no viene" style="background:#3b4a54">ACA</button>`
+              : t.telefono && t.asa
+              ? `<button class="btn-recordatorio" disabled title="El paciente no asistió" style="background:#3b4a54">ASA</button>`
               : t.telefono
               ? `<button class="btn-recordatorio" id="btnRec_${t.id}" onclick="enviarRecordatorio('${escHtml(t.id)}','${escHtml(t.telefono)}','${escHtml(t.nombre||"")}','${escHtml(t.hora)}','${escHtml(t.practica||"")}','${turnosFechaActual}','${encodeURIComponent(t.responsable||"")}','${encodeURIComponent(t.inicio||"")}')">Recordatorio</button>`
               : `<button class="btn-recordatorio" disabled title="Sin teléfono">Sin tel.</button>`
             }
+            ${t.puede_asa ? `<button class="btn-asa" data-id="${encodeURIComponent(t.id)}" data-nombre="${encodeURIComponent(t.nombre || "")}" data-hora="${encodeURIComponent(t.inicio ? horaAR(t.inicio) : (t.hora || ""))}" onclick="marcarNoAsistio(this)">No asistió</button>` : ""}
             ${t.telefono ? `<button class="btn-del-turno" data-id="${encodeURIComponent(t.id)}" data-nombre="${encodeURIComponent(t.nombre || "")}" data-hora="${encodeURIComponent(t.hora || "")}" onclick="eliminarTurno(this)">Eliminar</button>` : ""}
           </div>
         </div>`).join("");
@@ -3017,6 +3025,21 @@
       cargarPacientes(1);
       loadPatients();
     } catch { showToast("Error de conexión"); btn.disabled = false; }
+  }
+
+  // Ausente sin aviso (ASA): lo usan Inicio y Turnos
+  async function marcarNoAsistio(btn) {
+    const id = decodeURIComponent(btn.dataset.id), nombre = decodeURIComponent(btn.dataset.nombre) || "este paciente", hora = decodeURIComponent(btn.dataset.hora);
+    if (!confirm(`¿${nombre} no asistió a su turno de las ${hora}?\n\nQueda como "ASA — ausente sin aviso" en Google Calendar y en el registro. El paciente NO recibe ningún mensaje.`)) return;
+    btn.disabled = true; btn.textContent = "Guardando...";
+    try {
+      const r = await fetch(`${API}/appointments/${encodeURIComponent(id)}/asa`, { method: "POST", headers: authH() });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) throw new Error(data.error || `Error ${r.status}`);
+      showToast(`${nombre}: marcado como ASA`);
+      if (document.getElementById("inicioPanel").classList.contains("visible")) { dashTurnosHoy(); dashNovedades(); }
+      else cargarTurnos(turnosFechaActual);
+    } catch (e) { showToast(`No se pudo marcar: ${e.message}`, 5000); btn.disabled = false; btn.textContent = "No asistió"; }
   }
 
   async function eliminarTurno(btn) {
@@ -3157,20 +3180,22 @@
       const pacientes = turnos.filter(t => !t.todo_el_dia && t.telefono);
       const conf = pacientes.filter(t => estados[t.id] === "confirmado").length;
       const aca  = pacientes.filter(t => t.aca || estados[t.id] === "aca").length;
+      const asa  = pacientes.filter(t => t.asa).length;
       document.getElementById("dashHoyResumen").textContent = pacientes.length
-        ? `${pacientes.length} turno${pacientes.length !== 1 ? "s" : ""} · ${conf} confirmado${conf !== 1 ? "s" : ""}${aca ? ` · ${aca} avisó que no viene` : ""}`
+        ? `${pacientes.length} turno${pacientes.length !== 1 ? "s" : ""} · ${conf} confirmado${conf !== 1 ? "s" : ""}${aca ? ` · ${aca} avisó que no viene` : ""}${asa ? ` · ${asa} no ${asa !== 1 ? "asistieron" : "asistió"}` : ""}`
         : "";
       if (!turnos.length) { cont.innerHTML = '<div class="dash-vacio">No hay turnos hoy.</div>'; return; }
       const ahora = Date.now();
       const proximo = turnos.find(t => !t.todo_el_dia && t.inicio && new Date(t.inicio).getTime() > ahora && !t.aca);
       cont.innerHTML = turnos.map(t => {
-        const est = t.aca ? REC_ESTADOS.aca : (t.telefono ? REC_ESTADOS[estados[t.id]] : null);
+        const est = t.aca ? REC_ESTADOS.aca : t.asa ? REC_ESTADOS.asa : (t.telefono ? REC_ESTADOS[estados[t.id]] : null);
         const pasado = !t.todo_el_dia && t.inicio && new Date(t.inicio).getTime() <= ahora;
         const cls = t === proximo ? "proximo" : (pasado ? "pasado" : "");
         return `<div class="dash-row ${cls}">
           <div class="dash-hora">${t.todo_el_dia ? "Todo el día" : escHtml(t.inicio ? horaAR(t.inicio) : (t.hora || ""))}</div>
           <div class="dash-nombre">${escHtml(t.nombre || "Sin nombre")}${t.practica ? ` <small>· ${escHtml(t.practica)}</small>` : ""}${t === proximo ? ' <small style="color:#00a884">· próximo</small>' : ""}</div>
           ${_dashBadge(est)}
+          ${t.puede_asa ? `<button class="btn-asa" data-id="${encodeURIComponent(t.id)}" data-nombre="${encodeURIComponent(t.nombre || "")}" data-hora="${encodeURIComponent(t.inicio ? horaAR(t.inicio) : (t.hora || ""))}" onclick="marcarNoAsistio(this)">No asistió</button>` : ""}
         </div>`;
       }).join("");
     } catch (e) { cont.innerHTML = _dashErr(e); }

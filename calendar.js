@@ -474,6 +474,7 @@ async function getAppointmentsByDay(fecha, creds) {
         disponible:   ev.transparency === "transparent",
         todo_el_dia:  !ev.start.dateTime,
         aca:          (ev.summary || "").startsWith("ACA") || /^Estado: ACA/m.test(desc),
+        asa:          /^ASA\b/.test(ev.summary || "") || /^Estado: ASA/m.test(desc),
       };
     });
 }
@@ -593,6 +594,30 @@ async function marcarACA({ event_id, creds }) {
   return data;
 }
 
+// Turno "ausente sin aviso": lo marca el equipo cuando el turno ya pasó. No cambia "Mostrar como"
+// (el horario ya empezó, no hay nada que liberar). Se puede repetir sin duplicar textos.
+async function marcarASA({ event_id, creds }) {
+  const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
+  const calendar = google.calendar({ version: "v3", auth: getAuthClient(sa) });
+  const { data: ev } = await calendar.events.get({ calendarId: CALENDAR_ID, eventId: event_id });
+  const rechazar = error => Object.assign(new Error(error), { status: 400 });
+  const desc = ev?.description || "";
+  if (!ev || ev.status === "cancelled") throw rechazar("Ese turno ya no está en Google Calendar");
+  if ((ev.summary || "").startsWith("ACA") || /^Estado: ACA/m.test(desc)) throw rechazar("Ese turno está como ACA: el paciente avisó que no venía");
+  // Manda la hora de Calendar: el turno pudo moverse a mano
+  if (!ev.start?.dateTime || new Date(ev.start.dateTime) > new Date()) throw rechazar("El horario del turno todavía no pasó");
+  const nombre = (/Paciente:\s*(.+)/.exec(desc) || [])[1]?.trim() || ev.summary || "";
+  const summary = (ev.summary || "").startsWith("ASA —") ? ev.summary : `ASA — ${nombre}`;
+  const cuando = new Date().toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const description = /^Estado: ASA/m.test(desc) ? desc : `Estado: ASA — ausente sin aviso (marcado el ${cuando})\n${desc}`;
+  const { data } = await calendar.events.patch({
+    calendarId: CALENDAR_ID, eventId: event_id,
+    requestBody: { summary, description, colorId: "11" },
+  });
+  console.log(`[calendar] turno ${event_id} marcado ASA (${summary})`);
+  return data;
+}
+
 // Turnos futuros creados por Mía o el panel (descripción con "Paciente:" y "Teléfono:").
 // Se usa para la importación inicial del registro de turnos.
 async function listarTurnosDeMia({ creds, dias = 180 }) {
@@ -649,6 +674,7 @@ async function horariosLibres({ inicios, duracion_minutos = 30, creds }) {
 module.exports = {
   horariosLibres,
   marcarACA,
+  marcarASA,
   listarTurnosDeMia,
   checkAvailability,
   createAppointment,

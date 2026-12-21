@@ -742,6 +742,15 @@ async function getTurnosDelDia(consultorio_id, fecha) {
   return rows;
 }
 
+// Registro de varios eventos de Calendar a la vez
+async function getTurnosPorEventos(consultorio_id, event_ids) {
+  if (!USE_DB || !event_ids?.length) return [];
+  const { rows } = await pool.query(
+    "SELECT event_id, estado, origen FROM turnos WHERE consultorio_id = $1 AND event_id = ANY($2::text[])",
+    [consultorio_id, event_ids]);
+  return rows;
+}
+
 async function marcarRecordatorioEnviado(event_id, detalle, wamid = null) {
   if (!USE_DB) return null;
   const { rows } = await pool.query(
@@ -1478,7 +1487,7 @@ module.exports = {
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos
   registrarTurno, cambiarEstadoTurno, getTurnoByEvent, getTurnosDelDia, marcarRecordatorioEnviado, getTurnosConfirmadosReRecordados,
-  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getNovedadesDelDia,
+  registrarRespuestaTurno, getTurnoConRecordatorioPendiente, getTurnosConRecordatorioPendiente, tieneTurnoFuturo, getTurnosPorEventos, getNovedadesDelDia,
   // grupo familiar
   getFamiliares, getFamiliar, addFamiliar, updateFamiliar, deleteFamiliar, getGruposFamiliares, searchFamiliares,
   getFamiliarPorDni, getTitularesDeFamiliar, esTitularDe, vincularFamiliar, desvincularFamiliar,

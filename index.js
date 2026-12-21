@@ -10,7 +10,7 @@ const {
   checkAvailability, createAppointment, cancelAppointment,
   findPatientByIdentifier, getPatientAppointments, getAppointmentsByDay,
   getRegisteredPatientsInRange, createBlockEvent, getAvailableSlotsInRange, validarHorarioAtencion,
-  marcarACA, listarTurnosDeMia, horariosLibres,
+  marcarACA, marcarASA, listarTurnosDeMia, horariosLibres,
 } = require("./calendar");
 const { google } = require("googleapis");
 const { getSystemPrompt, TOOLS, config } = require("./agent");
@@ -2269,12 +2269,51 @@ async function asegurarPaciente(telefono, nombre, consultorio_id) {
 // ─────────────────────────────────────────────
 //  TURNOS DEL DÍA
 // ─────────────────────────────────────────────
+// "No asistió" es solo para turnos agendados por el sistema (Mía o el panel), no para eventos cargados a mano en Calendar
+function admiteASA(turno) {
+  return !!turno && turno.origen !== "calendar" && !["aca", "asa", "cancelado", "reprogramado"].includes(turno.estado);
+}
+
+// Marca un turno como ASA (ausente sin aviso) en Calendar y en el registro. El paciente no recibe nada.
+app.post("/appointments/:eventId/asa", authMiddleware, async (req, res) => {
+  try {
+    const consultorio_id = consultorioDe(req);
+    const turno = await db.getTurnoByEvent(req.params.eventId);
+    if (!turno || String(turno.consultorio_id) !== String(consultorio_id)) return res.status(404).json({ ok: false, error: "Ese turno no está en el registro de Mía" });
+    if (turno.estado === "asa") return res.json({ ok: true, ya_estaba: true });
+    if (!admiteASA(turno)) {
+      const error = turno.estado === "aca" ? "Ese turno está como ACA: el paciente avisó que no venía"
+        : turno.origen === "calendar" ? "Ese turno no lo agendó Mía" : "Ese turno está cancelado";
+      return res.status(400).json({ ok: false, error });
+    }
+    const perfil = await getPerfilActivo(consultorio_id);
+    const sender = await db.getUserByEmail(req.user.email).catch(() => null);
+    // Primero Calendar: si falla, el registro no se toca y se puede reintentar
+    await marcarASA({ event_id: turno.event_id, creds: credsCalendar(perfil) });
+    await db.cambiarEstadoTurno(turno.event_id, "asa", `no asistió — marcado por ${sender?.nombre || req.user.email}`);
+    console.log(`[turnos] ${turno.event_id} (${turno.nombre}) marcado ASA por ${req.user.email}`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[POST /appointments/asa]", err.message);
+    res.status(err.status === 400 ? 400 : 500).json({ ok: false, error: err.message });
+  }
+});
+
 app.get("/appointments/day", authMiddleware, async (req, res) => {
   try {
     const fecha = req.query.fecha || new Date().toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
     const perfil = await getPerfilActivo(consultorioDe(req));
     if (!perfil?.calendar_id) return res.json([]);
     const turnos = await getAppointmentsByDay(fecha, credsCalendar(perfil));
+    // Asistencia: se cruza con el registro. Si la base falla, la agenda se muestra igual (sin el botón "No asistió")
+    try {
+      const reg = new Map((await db.getTurnosPorEventos(consultorioDe(req), turnos.map(t => t.id))).map(r => [r.event_id, r]));
+      for (const t of turnos) {
+        const r = reg.get(t.id);
+        t.asa = !t.aca && (t.asa || r?.estado === "asa");
+        t.puede_asa = !t.aca && !t.todo_el_dia && new Date(t.inicio) <= new Date() && admiteASA(r);
+      }
+    } catch (e) { console.error("[GET /appointments/day] asistencia:", e.message); }
     res.json(turnos);
   } catch (err) {
     console.error("[GET /appointments/day]", err.message);
@@ -2380,6 +2419,7 @@ app.post("/appointments/reminder", authMiddleware, async (req, res) => {
         let turno = await db.getTurnoByEvent(event_id);
         if (turno && String(turno.consultorio_id) !== String(consultorioId)) turno = null;
         if (turno?.estado === "aca") return res.status(400).json({ ok: false, error: "Ese turno está cancelado (ACA)" });
+        if (turno?.estado === "asa") return res.status(400).json({ ok: false, error: "Ese turno está marcado como ASA (no asistió)" });
         if (!turno) {
           // Turno cargado a mano en Calendar: se registra para poder procesar la respuesta SI/NO
           const ini = inicio && inicio.includes("T") ? inicio : (fecha && hora ? `${fecha}T${hora.slice(0, 5)}:00-03:00` : null);
