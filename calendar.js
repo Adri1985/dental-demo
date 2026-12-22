@@ -289,7 +289,7 @@ async function checkAvailability({ fecha_desde, fecha_hasta, duracion_minutos, e
               inicio: isoArgentina(slotStart),
               label: slotStart.toLocaleString("es-AR", {
                 weekday: "long", day: "numeric", month: "long",
-                hour: "2-digit", minute: "2-digit",
+                hour: "2-digit", minute: "2-digit", hour12: false, // 24 hs: "16:00", como escriben los pacientes
                 timeZone: "America/Argentina/Buenos_Aires",
               }),
             });
@@ -422,6 +422,7 @@ async function createAppointment({ paciente_nombre, paciente_telefono, paciente_
       month: "long",
       hour: "2-digit",
       minute: "2-digit",
+      hour12: false,
       timeZone: "America/Argentina/Buenos_Aires",
     })}`,
   };
