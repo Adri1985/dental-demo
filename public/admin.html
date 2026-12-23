@@ -34,6 +34,29 @@
     .dropdown-item { display: block; width: 100%; text-align: left; background: none; border: none; padding: 10px 16px; color: #e9edef; font-size: 14px; cursor: pointer; }
     .dropdown-item:hover { background: #2a3942; }
     .dropdown-item.danger { color: #ff6b6b; }
+    /* Header: todas las secciones y acciones van en el menú desplegable */
+    .header-right .nav-view-btn, .header-right .nav-action-btn { display: none !important; }
+    .menu-btn { display: block !important; font-size: 14px; font-weight: 600; padding: 6px 14px; position: relative; }
+    .menu-btn.con-aviso::after { content: ""; position: absolute; top: -3px; right: -3px; width: 9px; height: 9px; background: #ef4444; border-radius: 50%; }
+    .dropdown-menu { min-width: 220px; }
+    .dropdown-item.active { color: #00a884; font-weight: 700; }
+    .dropdown-sep { height: 1px; background: #2a3942; margin: 6px 0; }
+    /* Reportes */
+    .rep-filtros { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
+    .rep-filtros label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: #8696a0; }
+    .rep-filtros .select { font-size: 12px; padding: 6px 8px; width: auto; }
+    .rep-cards { display: flex; gap: 10px; flex-wrap: wrap; }
+    .rep-card { background: #111b21; border: 1px solid #2a3942; border-radius: 10px; padding: 10px 16px; min-width: 120px; }
+    .rep-card b { display: block; font-size: 22px; color: #e9edef; }
+    .rep-card span { font-size: 11px; color: #8696a0; }
+    .rep-tabla-wrap { overflow-x: auto; border: 1px solid #2a3942; border-radius: 10px; }
+    .rep-tabla { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .rep-tabla th { text-align: left; color: #8696a0; font-weight: 600; padding: 8px 10px; border-bottom: 1px solid #2a3942; background: #111b21; position: sticky; top: 0; white-space: nowrap; }
+    .rep-tabla td { padding: 7px 10px; border-bottom: 1px solid #1f2c34; color: #e9edef; vertical-align: top; }
+    .rep-tabla td small { color: #8696a0; }
+    .rep-tipo { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+    .rep-tipo.aca { background: #4a3a10; color: #ffd166; }
+    .rep-tipo.asa { background: #4a1a1a; color: #ff8080; }
     .main { display: flex; flex: 1; overflow: hidden; }
     .sidebar { width: 320px; flex-shrink: 0; border-right: 1px solid #2a3942; display: flex; flex-direction: column; overflow: hidden; }
     .sidebar-header { padding: 12px 16px; background: #202c33; border-bottom: 1px solid #2a3942; font-size: 13px; color: #8696a0; display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
@@ -340,17 +363,19 @@
     <button class="nav-action-btn" id="btnMiaChat" onclick="toggleMiaChat()">✦ Mía</button>
     <button class="nav-action-btn" onclick="abrirConfig()">⚙ Config</button>
     <button class="nav-action-btn danger" onclick="logout()">Salir</button>
-    <button class="menu-btn" onclick="toggleMenu()">⋮</button>
+    <button class="menu-btn" onclick="toggleMenu()">☰ <span id="menuSeccion">Inicio</span> ▾</button>
   </div>
   <div class="dropdown-menu" id="dropdownMenu">
-    <button class="dropdown-item" onclick="closeMenu();setView('inicio')">🏠 Inicio</button>
-    <button class="dropdown-item" onclick="closeMenu();setView('chats')">💬 Chats</button>
-    <button class="dropdown-item" onclick="closeMenu();setView('turnos')">📅 Turnos del día</button>
-    <button class="dropdown-item" onclick="closeMenu();setView('pacientes')">👤 Pacientes</button>
-    <button class="dropdown-item" onclick="closeMenu();setView('coordinaciones')">🗂 Coordinaciones</button>
-    <button class="dropdown-item" onclick="closeMenu();setView('notificaciones')">🔔 Notificaciones</button>
-    <button class="dropdown-item" onclick="closeMenu();setView('grupos')">👪 Grupos familiares</button>
-    <button class="dropdown-item" onclick="closeMenu();toggleMiaChat()">✦ Consultar a Mía</button>
+    <button class="dropdown-item" data-vista="inicio" onclick="closeMenu();setView('inicio')">🏠 Inicio</button>
+    <button class="dropdown-item" data-vista="chats" onclick="closeMenu();setView('chats')">💬 Chats</button>
+    <button class="dropdown-item" data-vista="turnos" onclick="closeMenu();setView('turnos')">📅 Turnos del día</button>
+    <button class="dropdown-item" data-vista="pacientes" onclick="closeMenu();setView('pacientes')">👤 Pacientes</button>
+    <button class="dropdown-item" data-vista="coordinaciones" onclick="closeMenu();setView('coordinaciones')">🗂 Coordinaciones</button>
+    <button class="dropdown-item" data-vista="notificaciones" onclick="closeMenu();setView('notificaciones')">🔔 Notificaciones</button>
+    <button class="dropdown-item" data-vista="grupos" onclick="closeMenu();setView('grupos')">👪 Grupos familiares</button>
+    <button class="dropdown-item" data-vista="reportes" onclick="closeMenu();setView('reportes')">📊 Reportes</button>
+    <div class="dropdown-sep"></div>
+    <button class="dropdown-item" onclick="closeMenu();toggleMiaChat()">✦ Consultar a Mía <span id="menuMiaAviso" style="display:none;color:#ef4444">●</span></button>
     <button class="dropdown-item" onclick="closeMenu();abrirConfig()">⚙ Config</button>
     <button class="dropdown-item danger" onclick="closeMenu();logout()">Salir</button>
   </div>
@@ -507,6 +532,35 @@
     </div>
     <div id="coordLista" style="display:flex;flex-direction:column;gap:2px">
       <div style="color:#8696a0;font-size:13px">Cargando…</div>
+    </div>
+  </div>
+
+  <!-- Vista Reportes -->
+  <div class="turnos-panel" id="reportesPanel" style="padding:20px 24px;overflow-y:auto;gap:14px">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <div style="flex:1;min-width:200px">
+        <div style="font-size:16px;font-weight:600;color:#e9edef">Reportes</div>
+        <div style="font-size:12px;color:#8696a0;margin-top:2px">Elegí un reporte</div>
+      </div>
+      <select class="select" id="repElegido" style="font-size:12px;padding:6px 8px;width:auto">
+        <option value="aca_asa">ACA y ASA (ausencias)</option>
+      </select>
+    </div>
+    <div id="repAcaAsa" style="display:flex;flex-direction:column;gap:12px">
+      <div style="font-size:12px;color:#8696a0"><b style="color:#ffd166">ACA</b>: ausente con aviso (el paciente avisó que no venía). <b style="color:#ff8080">ASA</b>: ausente sin aviso (no vino y no avisó). Incluye lo que registró el sistema y lo marcado a mano en Google Calendar.</div>
+      <div class="rep-filtros">
+        <label>Desde<input type="date" class="select" id="repDesde"></label>
+        <label>Hasta<input type="date" class="select" id="repHasta"></label>
+        <label>Tipo<select class="select" id="repTipo" onchange="renderReporteAcaAsa()"><option value="">ACA y ASA</option><option value="aca">Solo ACA</option><option value="asa">Solo ASA</option></select></label>
+        <label>Cómo se marcó<select class="select" id="repFuente" onchange="renderReporteAcaAsa()"><option value="">Todos</option><option value="sistema">Por el sistema</option><option value="manual">A mano en Calendar</option></select></label>
+        <label>Paciente<input type="text" class="select" id="repBuscar" placeholder="Nombre o teléfono" oninput="renderReporteAcaAsa()" style="width:170px"></label>
+        <button class="btn" style="background:#00a884;color:#fff" onclick="cargarReporteAcaAsa()">Actualizar</button>
+        <button class="btn" style="border:1px solid #3a4952;color:#8696a0;background:none" onclick="descargarReporteAcaAsa()">Descargar CSV</button>
+      </div>
+      <div id="repAviso"></div>
+      <div class="rep-cards" id="repCards"></div>
+      <div id="repMeses"></div>
+      <div id="repTabla"><div class="dash-vacio">Cargando...</div></div>
     </div>
   </div>
 
@@ -2268,6 +2322,9 @@
       const tasks = await fetch(`${API}/admin/pending-tasks`, { headers: authH() }).then(r => r.json());
       const btn = document.getElementById("btnMiaChat");
       const badge = document.getElementById("miaBadge");
+      document.querySelector(".menu-btn")?.classList.toggle("con-aviso", tasks.length > 0);
+      const avisoMenu = document.getElementById("menuMiaAviso");
+      if (avisoMenu) avisoMenu.style.display = tasks.length > 0 ? "" : "none";
       if (tasks.length > 0) {
         if (!badge) {
           const b = document.createElement("span");
@@ -2536,7 +2593,7 @@
   document.addEventListener("click", e => {
     const menu = document.getElementById("dropdownMenu");
     const btn = document.querySelector(".menu-btn");
-    if (!menu.contains(e.target) && e.target !== btn) closeMenu();
+    if (!menu.contains(e.target) && !btn.contains(e.target)) closeMenu();
   });
 
   // Arranque
@@ -2602,7 +2659,8 @@
     const esNotif     = vista === "notificaciones";
     const esGrupos    = vista === "grupos";
     const esInicio    = vista === "inicio";
-    const esChats     = !esTurnos && !esPacientes && !esCoord && !esNotif && !esGrupos && !esInicio;
+    const esReportes  = vista === "reportes";
+    const esChats     = !esTurnos && !esPacientes && !esCoord && !esNotif && !esGrupos && !esInicio && !esReportes;
     document.getElementById("sidebar").style.display        = esChats ? "" : "none";
     document.getElementById("convoPanel").style.display     = esChats ? "" : "none";
     document.getElementById("turnosPanel").classList.toggle("visible", esTurnos);
@@ -2611,6 +2669,12 @@
     document.getElementById("notifPanel").classList.toggle("visible", esNotif);
     document.getElementById("gruposPanel").classList.toggle("visible", esGrupos);
     document.getElementById("inicioPanel").classList.toggle("visible", esInicio);
+    document.getElementById("reportesPanel").classList.toggle("visible", esReportes);
+    // Menú desplegable: sección actual en el botón y marcada en la lista
+    const vistaActual = esChats ? "chats" : vista;
+    document.querySelectorAll("#dropdownMenu .dropdown-item[data-vista]").forEach(b => b.classList.toggle("active", b.dataset.vista === vistaActual));
+    const itemActual = document.querySelector(`#dropdownMenu .dropdown-item[data-vista="${vistaActual}"]`);
+    if (itemActual) document.getElementById("menuSeccion").textContent = itemActual.textContent.trim();
     document.getElementById("btnViewInicio").classList.toggle("active", esInicio);
     document.getElementById("btnViewGrupos").classList.toggle("active", esGrupos);
     document.getElementById("btnViewNotif").classList.toggle("active", esNotif);
@@ -2624,6 +2688,85 @@
     if (esNotif)     { cargarRecordatorios(); cargarNovedades(); }
     if (esGrupos)    cargarGrupos();
     if (esInicio)    cargarInicio();
+    if (esReportes)  cargarReporteAcaAsa();
+  }
+
+  // ─── REPORTES ────────────────────────────────────────────────
+  let _repAcaAsa = null;
+  const _repFecha = iso => new Date(iso).toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "short", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+  async function cargarReporteAcaAsa() {
+    const cont = document.getElementById("repTabla");
+    cont.innerHTML = '<div class="dash-vacio">Cargando...</div>';
+    const q = new URLSearchParams();
+    const d = document.getElementById("repDesde").value, h = document.getElementById("repHasta").value;
+    if (d) q.set("desde", d); if (h) q.set("hasta", h);
+    try {
+      const r = await fetch(`${API}/admin/reportes/aca-asa?${q}`, { headers: authH() });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "No se pudo cargar el reporte");
+      _repAcaAsa = j;
+      document.getElementById("repDesde").value = j.desde;
+      document.getElementById("repHasta").value = j.hasta;
+      renderReporteAcaAsa();
+    } catch (e) {
+      _repAcaAsa = null;
+      document.getElementById("repCards").innerHTML = ""; document.getElementById("repMeses").innerHTML = ""; document.getElementById("repAviso").innerHTML = "";
+      cont.innerHTML = `<div style="color:#e06060;font-size:13px">${escHtml(e.message)}</div>`;
+    }
+  }
+  function _repFiltrados() {
+    if (!_repAcaAsa) return [];
+    const tipo = document.getElementById("repTipo").value, fuente = document.getElementById("repFuente").value;
+    const txt = document.getElementById("repBuscar").value.trim().toLowerCase();
+    return _repAcaAsa.items.filter(i => (!tipo || i.tipo === tipo)
+      && (!fuente || (fuente === "manual") === !!i.manual)
+      && (!txt || `${i.nombre || ""} ${i.telefono || ""}`.toLowerCase().includes(txt)));
+  }
+  function renderReporteAcaAsa() {
+    if (!_repAcaAsa) return;
+    const lista = _repFiltrados();
+    const nAca = lista.filter(i => i.tipo === "aca").length, nAsa = lista.filter(i => i.tipo === "asa").length, nMan = lista.filter(i => i.manual).length;
+    document.getElementById("repAviso").innerHTML = _repAcaAsa.aviso ? `<div style="background:#4a3a10;color:#ffd166;padding:8px 12px;border-radius:8px;font-size:12px">${escHtml(_repAcaAsa.aviso)}</div>` : "";
+    document.getElementById("repCards").innerHTML = `
+      <div class="rep-card"><b style="color:#ffd166">${nAca}</b><span>ACA · ausente con aviso</span></div>
+      <div class="rep-card"><b style="color:#ff8080">${nAsa}</b><span>ASA · ausente sin aviso</span></div>
+      <div class="rep-card"><b>${nAca + nAsa}</b><span>Total</span></div>
+      <div class="rep-card"><b>${nMan}</b><span>Marcados a mano en Calendar</span></div>`;
+    // Por mes (fecha del turno)
+    const meses = {};
+    lista.forEach(i => { const k = new Date(i.inicio).toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" }).slice(0, 7); (meses[k] ||= { aca: 0, asa: 0 })[i.tipo]++; });
+    const claves = Object.keys(meses).sort().reverse();
+    const nombreMes = k => new Date(`${k}-15T12:00:00Z`).toLocaleDateString("es-AR", { month: "long", year: "numeric", timeZone: "UTC" });
+    document.getElementById("repMeses").innerHTML = claves.length ? `<div class="rep-tabla-wrap" style="max-width:420px"><table class="rep-tabla">
+      <tr><th>Mes del turno</th><th>ACA</th><th>ASA</th><th>Total</th></tr>
+      ${claves.map(k => `<tr><td>${nombreMes(k)}</td><td>${meses[k].aca}</td><td>${meses[k].asa}</td><td>${meses[k].aca + meses[k].asa}</td></tr>`).join("")}
+    </table></div>` : "";
+    const cont = document.getElementById("repTabla");
+    if (!lista.length) { cont.innerHTML = '<div class="dash-vacio">No hay turnos ACA ni ASA en ese período.</div>'; return; }
+    cont.innerHTML = `<div class="rep-tabla-wrap"><table class="rep-tabla">
+      <tr><th>Turno</th><th>Paciente</th><th>Práctica</th><th>Tipo</th><th>Cómo se marcó</th><th>Marcado el</th><th></th></tr>
+      ${lista.map(i => `<tr>
+        <td style="white-space:nowrap">${_repFecha(i.inicio)}</td>
+        <td>${escHtml(i.nombre || "—")}${i.telefono ? `<br><small>${escHtml(i.telefono)}</small>` : ""}</td>
+        <td>${escHtml(i.practica || "—")}</td>
+        <td><span class="rep-tipo ${i.tipo}">${i.tipo.toUpperCase()}</span></td>
+        <td>${escHtml(i.fuente)}${i.detalle ? `<br><small>${escHtml(i.detalle)}</small>` : ""}</td>
+        <td style="white-space:nowrap">${i.marcado_at ? _repFecha(i.marcado_at) : "<small>—</small>"}</td>
+        <td>${i.telefono && patients.some(p => p.telefono === i.telefono) ? `<button class="dash-btn" data-tel="${encodeURIComponent(i.telefono)}" onclick="dashAbrirChat(this)">Ver chat</button>` : ""}</td>
+      </tr>`).join("")}
+    </table></div>`;
+  }
+  function descargarReporteAcaAsa() {
+    const lista = _repFiltrados();
+    if (!lista.length) { showToast("No hay filas para descargar"); return; }
+    const c = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const filas = [["Fecha del turno", "Paciente", "Teléfono", "Práctica", "Tipo", "Cómo se marcó", "Detalle", "Marcado el"].map(c).join(";")]
+      .concat(lista.map(i => [_repFecha(i.inicio), i.nombre, i.telefono, i.practica, i.tipo.toUpperCase(), i.fuente, i.detalle, i.marcado_at ? _repFecha(i.marcado_at) : ""].map(c).join(";")));
+    const blob = new Blob(["\ufeff" + filas.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `aca-asa_${_repAcaAsa.desde}_${_repAcaAsa.hasta}.csv`;
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
   // ─── GRUPOS FAMILIARES ───────────────────────────────────────

@@ -742,6 +742,23 @@ async function getCoordinacionesEnCurso(consultorio_id = 1) {
   return rows;
 }
 
+// Reporte ACA / ASA: turnos registrados con ese estado en un rango (fecha del turno), con cuándo se marcaron
+async function getTurnosAcaAsa(consultorio_id, desde, hasta) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT t.event_id, t.telefono, t.nombre, t.practica, t.inicio, t.origen, t.estado, t.respuesta, t.respuesta_at,
+            ev.created_at AS marcado_at, ev.detalle AS marcado_detalle
+     FROM turnos t
+     LEFT JOIN LATERAL (SELECT e.created_at, e.detalle FROM turno_eventos e
+                        WHERE e.turno_id = t.id AND e.tipo = t.estado ORDER BY e.created_at DESC LIMIT 1) ev ON true
+     WHERE COALESCE(t.consultorio_id, 1) = COALESCE($1, 1) AND t.estado IN ('aca','asa')
+       AND t.inicio >= $2 AND t.inicio < $3
+     ORDER BY t.inicio DESC`,
+    [consultorio_id || null, desde, hasta]
+  );
+  return rows;
+}
+
 // ─── Registro de turnos ───────────────────────────────────────
 // Alta de un turno. Si ya existe (mismo evento de Calendar) no se toca.
 // conEvento=false se usa en la importación inicial, para no llenar las notificaciones del día.
@@ -1610,7 +1627,7 @@ async function deleteProfile(id) {
 module.exports = {
   initDB,
   // pending tasks
-  createPendingTask, getPendingTask, updatePendingTaskStatus, updatePendingTaskOpciones, getPendingTasksNeedingReview, getCoordinacionesEnCurso,
+  createPendingTask, getPendingTask, updatePendingTaskStatus, updatePendingTaskOpciones, getPendingTasksNeedingReview, getCoordinacionesEnCurso, getTurnosAcaAsa,
   // historial del equipo con Mía
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos

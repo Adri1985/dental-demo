@@ -10,7 +10,7 @@ const {
   checkAvailability, createAppointment, cancelAppointment,
   findPatientByIdentifier, getPatientAppointments, getAppointmentsByDay,
   getRegisteredPatientsInRange, createBlockEvent, getAvailableSlotsInRange, validarHorarioAtencion,
-  marcarACA, marcarASA, getEvento, listarTurnosDeMia, horariosLibres,
+  marcarACA, marcarASA, getEvento, listarTurnosDeMia, horariosLibres, listarAcaAsa,
 } = require("./calendar");
 const { google } = require("googleapis");
 const { getSystemPrompt, TOOLS, config } = require("./agent");
@@ -2554,6 +2554,62 @@ app.post("/appointments/:eventId/asa", authMiddleware, async (req, res) => {
   } catch (err) {
     console.error("[POST /appointments/asa]", err.message);
     res.status(err.status === 400 ? 400 : 500).json({ ok: false, error: err.message });
+  }
+});
+
+// ─── Reportes ────────────────────────────────────────────────
+// ACA y ASA: lo registrado por el sistema (base) + lo marcado a mano en Google Calendar. Solo lectura.
+app.get("/admin/reportes/aca-asa", authMiddleware, async (req, res) => {
+  try {
+    const DIA = 86400000;
+    const fechaOk = f => /^\d{4}-\d{2}-\d{2}$/.test(f || "");
+    const hoy = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
+    const desdeF = fechaOk(req.query.desde) ? req.query.desde : new Date(Date.now() - 365 * DIA).toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
+    const hastaF = fechaOk(req.query.hasta) ? req.query.hasta : new Date(Date.now() + 60 * DIA).toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
+    const desde = new Date(`${desdeF}T00:00:00-03:00`), hasta = new Date(new Date(`${hastaF}T00:00:00-03:00`).getTime() + DIA);
+    if (hasta <= desde) return res.status(400).json({ error: "El rango de fechas está invertido." });
+    if (hasta - desde > 3 * 366 * DIA) return res.status(400).json({ error: "El rango no puede superar 3 años." });
+    const consultorio = consultorioDe(req);
+
+    const items = new Map();
+    // 1) Base: ACA = el paciente respondió que no al recordatorio; ASA = "No asistió" desde el panel
+    for (const t of await db.getTurnosAcaAsa(consultorio, desde.toISOString(), hasta.toISOString())) {
+      items.set(t.event_id, {
+        event_id: t.event_id, tipo: t.estado, inicio: t.inicio, nombre: t.nombre, telefono: t.telefono, practica: t.practica,
+        fuente: t.estado === "aca" ? "El paciente avisó (respondió NO al recordatorio)" : "Marcado en el panel (No asistió)",
+        manual: false, marcado_at: t.marcado_at || t.respuesta_at || null, detalle: t.marcado_detalle || null,
+      });
+    }
+    // 2) Calendar: lo marcado a mano (o lo que el sistema no tiene registrado con ese estado)
+    let aviso = null;
+    try {
+      const perfil = await getPerfilActivo(consultorio);
+      if (perfil?.calendar_id) {
+        const cal = await listarAcaAsa({ desde, hasta, creds: credsCalendar(perfil) });
+        const reg = new Map((await db.getTurnosPorEventos(consultorio, cal.map(e => e.event_id))).map(r => [r.event_id, r]));
+        for (const e of cal) {
+          const previo = items.get(e.event_id);
+          if (previo && previo.tipo === e.tipo) { previo.en_calendar = true; continue; }
+          const r = reg.get(e.event_id);
+          items.set(e.event_id, {
+            event_id: e.event_id, tipo: e.tipo, inicio: e.inicio, nombre: e.nombre, telefono: e.telefono, practica: e.practica || r?.practica || null,
+            fuente: "Marcado a mano en Google Calendar", manual: true, en_calendar: true,
+            marcado_at: null, detalle: r ? `En el sistema figura como "${r.estado}"` : "Turno no registrado por el sistema",
+          });
+        }
+      } else aviso = "No hay un Google Calendar conectado: se muestra solo lo registrado por el sistema.";
+    } catch (e) {
+      console.error("[reportes/aca-asa] calendar:", e.message);
+      aviso = "No se pudo leer Google Calendar: se muestra solo lo registrado por el sistema (pueden faltar los marcados a mano).";
+    }
+    const lista = [...items.values()].sort((a, b) => new Date(b.inicio) - new Date(a.inicio));
+    res.json({
+      desde: desdeF, hasta: hastaF, hoy, aviso, items: lista,
+      resumen: { aca: lista.filter(i => i.tipo === "aca").length, asa: lista.filter(i => i.tipo === "asa").length, manuales: lista.filter(i => i.manual).length },
+    });
+  } catch (err) {
+    console.error("[reportes/aca-asa]", err);
+    res.status(500).json({ error: "No se pudo armar el reporte." });
   }
 });
 

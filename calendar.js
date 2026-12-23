@@ -693,8 +693,37 @@ async function horariosLibres({ inicios, duracion_minutos = 30, creds }) {
   });
 }
 
+// Reporte: eventos marcados ACA o ASA en el calendario en un rango (incluye los marcados a mano en Google Calendar)
+async function listarAcaAsa({ desde, hasta, creds }) {
+  const { sa, calendarId: CALENDAR_ID } = resolverCreds(creds);
+  const calendar = google.calendar({ version: "v3", auth: getAuthClient(sa) });
+  const extraer = (desc, campo) => { const m = desc.match(new RegExp(`${campo}: (.+)`)); return m ? m[1].trim() : null; };
+  let items = [], pageToken;
+  do {
+    const { data } = await calendar.events.list({
+      calendarId: CALENDAR_ID, timeMin: new Date(desde).toISOString(), timeMax: new Date(hasta).toISOString(),
+      singleEvents: true, maxResults: 2500, ...(pageToken ? { pageToken } : {}),
+    });
+    items = items.concat(data.items || []);
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  return items
+    .filter(ev => ev.status !== "cancelled")
+    .map(ev => {
+      const desc = ev.description || "", summary = ev.summary || "";
+      const aca = /^ACA\b/.test(summary) || /^Estado: ACA/m.test(desc);
+      const asa = !aca && (/^ASA\b/.test(summary) || /^Estado: ASA/m.test(desc));
+      if (!aca && !asa) return null;
+      const nombre = extraer(desc, "Paciente") || summary.replace(/^(ACA|ASA)\s*[—–-]?\s*/, "").trim() || summary;
+      return { event_id: ev.id, tipo: aca ? "aca" : "asa", inicio: ev.start.dateTime || ev.start.date, nombre,
+               telefono: extraer(desc, "Teléfono"), practica: extraer(desc, "Práctica"), summary };
+    })
+    .filter(Boolean);
+}
+
 module.exports = {
   horariosLibres,
+  listarAcaAsa,
   marcarACA,
   marcarASA,
   getEvento,
