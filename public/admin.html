@@ -382,7 +382,7 @@
       <div class="dash-card">
         <div class="dash-card-head">
           <div class="dash-card-title">⚠️ Requiere tu atención <span class="dash-count" id="dashAtencionCount" style="display:none"></span></div>
-          <div class="dash-card-sub">Turnos liberados para la lista de espera, alertas, chats esperando intervención, coordinaciones donde Mía te consulta y coordinaciones en curso</div>
+          <div class="dash-card-sub">Turnos liberados para la lista de espera, alertas, chats esperando intervención y coordinaciones sin turno (las que Mía te consulta o llevan más de 4 horas)</div>
         </div>
         <div class="dash-card-body" id="dashAtencion"><div class="dash-vacio">Cargando...</div></div>
         <div class="dash-card-foot"><button class="dash-link" onclick="setView('chats')">Ir a los chats →</button></div>
@@ -401,7 +401,7 @@
       <div class="dash-card">
         <div class="dash-card-head">
           <div class="dash-card-title">📰 Novedades de hoy</div>
-          <div class="dash-card-sub">Confirmaciones, cancelaciones y turnos nuevos</div>
+          <div class="dash-card-sub">Coordinaciones en curso, confirmaciones, cancelaciones y turnos nuevos</div>
         </div>
         <div class="dash-card-body" id="dashNov"><div class="dash-vacio">Cargando...</div></div>
         <div class="dash-card-foot"><button class="dash-link" onclick="setView('notificaciones')">Ver notificaciones →</button></div>
@@ -3335,12 +3335,36 @@
     dashRecordatorios(); dashNovedades();
   }
 
+  // "hace 5 min", "hace 3 horas", "hace 2 días"
+  function _haceCuanto(ts) {
+    const min = Math.max(0, Math.floor((Date.now() - new Date(ts).getTime()) / 60000));
+    if (min < 1) return "recién";
+    if (min < 60) return `hace ${min} min`;
+    const h = Math.floor(min / 60);
+    if (h < 24) return `hace ${h} ${h === 1 ? "hora" : "horas"}`;
+    const d = Math.floor(h / 24);
+    return `hace ${d} ${d === 1 ? "día" : "días"}`;
+  }
+  const COORD_DEMORA_MS = 4 * 60 * 60 * 1000; // más de 4 horas sin turno → Requiere tu atención
+  const _coordDemorada = t => t.created_at && Date.now() - new Date(t.created_at).getTime() > COORD_DEMORA_MS;
+  const _coordEstado = t => t.respondio_at ? ["Respondió, sin turno todavía", "#1a3a4a", "#7fd1ff"] : ["Esperando respuesta", "#1f2c34", "#aebac1"];
+
   async function dashNovedades() {
     const cont = document.getElementById("dashNov");
     try {
-      const nov = await _dashGet(`/admin/novedades`);
-      if (!nov.length) { cont.innerHTML = '<div class="dash-vacio">Sin novedades por ahora.</div>'; return; }
-      cont.innerHTML = nov.slice(0, 30).map(n => {
+      const [nov, enCurso] = await Promise.all([_dashGet(`/admin/novedades`), _dashGet(`/admin/coordinaciones-en-curso`).catch(() => [])]);
+      if (!nov.length && !(enCurso || []).length) { cont.innerHTML = '<div class="dash-vacio">Sin novedades por ahora.</div>'; return; }
+      // Coordinaciones en curso (enviadas, el paciente todavía no tiene turno): arriba, con hace cuánto se enviaron
+      const coords = (enCurso || []).map(t => {
+        const estado = _coordEstado(t);
+        return `<div class="dash-row">
+          <div class="dash-hora" style="font-weight:400;color:#8696a0">${horaAR(t.created_at)}</div>
+          <div class="dash-nombre" style="white-space:normal">📨 Coordinación en curso · ${escHtml(t.nombre_paciente || t.telefono)}${t.familiar ? ` <small>(para ${escHtml(t.familiar)})</small>` : ""} <small>· ${escHtml(t.motivo || "turno")} · enviada ${_haceCuanto(t.created_at)}</small></div>
+          <span class="dash-badge" style="background:${estado[1]};color:${estado[2]}">${estado[0]}</span>
+          <button class="dash-btn" data-tel="${encodeURIComponent(t.telefono)}" onclick="dashAbrirChat(this)">Ver chat</button>
+        </div>`;
+      }).join("");
+      cont.innerHTML = coords + nov.slice(0, 30).map(n => {
         const turno = n.inicio ? `${new Date(n.inicio).toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", weekday: "short", day: "2-digit", month: "2-digit" })} ${horaAR(n.inicio)}` : "";
         return `<div class="dash-row">
           <div class="dash-hora" style="font-weight:400;color:#8696a0">${horaAR(n.created_at)}</div>
@@ -3374,13 +3398,12 @@
          <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)} <small>· no pudo en las fechas ofrecidas${t.motivo ? ` (${escHtml(t.motivo)})` : ""}</small></div>
          <button class="dash-btn" onclick="dashAbrirMia()">Abrir Mía</button>`,
         descartar: `data-tipo="coordinacion" data-id="${t.id}" data-nombre="${nom(t.nombre_paciente || t.telefono)}"` }));
-      // Coordinaciones en curso: enviadas por el doctor, el paciente todavía no tiene turno (no suman al contador)
-      (enCurso || []).forEach(t => {
-        const envio = t.created_at ? new Date(t.created_at).toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
-        const estado = t.respondio_at ? ["Respondió, sin turno todavía", "#1a3a4a", "#7fd1ff"] : ["Esperando respuesta", "#1f2c34", "#aebac1"];
-        items.push({ orden: 4, accion: false, tel: t.telefono, html:
-        `<span class="dash-badge" style="background:#2a2410;color:#e0c070">Coordinación en curso</span>
-         <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)}${t.familiar ? ` <small>(para ${escHtml(t.familiar)})</small>` : ""} <small>· ${escHtml(t.motivo || "turno")}${envio ? ` · enviada el ${envio}` : ""}</small></div>
+      // Coordinaciones en curso hace más de 4 horas sin turno (las más nuevas están en Novedades de hoy)
+      (enCurso || []).filter(_coordDemorada).forEach(t => {
+        const estado = _coordEstado(t);
+        items.push({ orden: 0.5, tel: t.telefono, html:
+        `<span class="dash-badge" style="background:#3a2a0a;color:#f5c842">Coordinación sin turno</span>
+         <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)}${t.familiar ? ` <small>(para ${escHtml(t.familiar)})</small>` : ""} <small>· ${escHtml(t.motivo || "turno")} · enviada ${_haceCuanto(t.created_at)}</small></div>
          <span class="dash-badge" style="background:${estado[1]};color:${estado[2]}">${estado[0]}</span>`,
         descartar: `data-tipo="coordinacion" data-id="${t.id}" data-nombre="${nom(t.nombre_paciente || t.telefono)}"` });
       });
@@ -3437,6 +3460,7 @@
       }
       showToast("Descartado");
       dashAtencion();
+      if (btn.dataset.tipo === "coordinacion") dashNovedades();
     } catch { showToast("No se pudo descartar"); btn.disabled = false; }
   }
   function dashAbrirMia() { if (!_miaAbierto) toggleMiaChat(); }
