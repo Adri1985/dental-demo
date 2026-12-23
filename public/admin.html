@@ -235,8 +235,14 @@
     .dash-row { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid #1f2c34; font-size: 13px; }
     .dash-row.pasado > :not(.btn-asa) { opacity: .5; }
     /* Requiere tu atención: filas con varios botones → bajan de línea en vez de desbordar la tarjeta */
-    #dashAtencion .dash-row { flex-wrap: wrap; }
-    #dashAtencion .dash-row .dash-nombre { min-width: 180px; }
+    /* Requiere tu atención: dos líneas fijas → arriba etiqueta + paciente, abajo estado y botones a la derecha (entra en una Mac de 13") */
+    #dashAtencion .dash-row { flex-wrap: wrap; row-gap: 3px; column-gap: 6px; }
+    #dashAtencion .dash-row > * { order: 2; }
+    #dashAtencion .dash-row > :first-child, #dashAtencion .dash-row > .dash-nombre { order: 0; }
+    #dashAtencion .dash-row::before { content: ""; order: 1; flex-basis: 100%; height: 0; }
+    #dashAtencion .dash-btn { padding: 4px 9px; }
+    #dashAtencion .dash-row .dash-nombre { flex: 1 1 0; min-width: 0; white-space: normal; }
+    #dashAtencion .dash-row > .dash-nombre + * { margin-left: auto; }
     .btn-asa { background: none; border: 1px solid #ff8080; color: #ff8080; border-radius: 20px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
     .btn-asa:hover { background: rgba(255,128,128,0.12); }
     .btn-asa:disabled { opacity: .5; cursor: default; }
