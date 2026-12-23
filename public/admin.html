@@ -234,6 +234,9 @@
     .dash-card-foot { padding: 8px 16px; border-top: 1px solid #2a3942; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
     .dash-row { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid #1f2c34; font-size: 13px; }
     .dash-row.pasado > :not(.btn-asa) { opacity: .5; }
+    /* Requiere tu atención: filas con varios botones → bajan de línea en vez de desbordar la tarjeta */
+    #dashAtencion .dash-row { flex-wrap: wrap; }
+    #dashAtencion .dash-row .dash-nombre { min-width: 180px; }
     .btn-asa { background: none; border: 1px solid #ff8080; color: #ff8080; border-radius: 20px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
     .btn-asa:hover { background: rgba(255,128,128,0.12); }
     .btn-asa:disabled { opacity: .5; cursor: default; }
@@ -379,7 +382,7 @@
       <div class="dash-card">
         <div class="dash-card-head">
           <div class="dash-card-title">⚠️ Requiere tu atención <span class="dash-count" id="dashAtencionCount" style="display:none"></span></div>
-          <div class="dash-card-sub">Turnos liberados para la lista de espera, alertas, chats esperando intervención y coordinaciones donde Mía te consulta</div>
+          <div class="dash-card-sub">Turnos liberados para la lista de espera, alertas, chats esperando intervención, coordinaciones donde Mía te consulta y coordinaciones en curso</div>
         </div>
         <div class="dash-card-body" id="dashAtencion"><div class="dash-vacio">Cargando...</div></div>
         <div class="dash-card-foot"><button class="dash-link" onclick="setView('chats')">Ir a los chats →</button></div>
@@ -3351,7 +3354,7 @@
     const cont = document.getElementById("dashAtencion");
     const badge = document.getElementById("dashAtencionCount");
     try {
-      const [pacs, tasks, espera] = await Promise.all([_dashGet(`/patients`), _dashGet(`/admin/pending-tasks`).catch(() => []), _dashGet(`/admin/lista-espera`).catch(() => [])]);
+      const [pacs, tasks, espera, enCurso] = await Promise.all([_dashGet(`/patients`), _dashGet(`/admin/pending-tasks`).catch(() => []), _dashGet(`/admin/lista-espera`).catch(() => []), _dashGet(`/admin/coordinaciones-en-curso`).catch(() => [])]);
       const items = [];
       const nom = x => encodeURIComponent(x || "");
       _leData = espera || [];
@@ -3371,6 +3374,16 @@
          <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)} <small>· no pudo en las fechas ofrecidas${t.motivo ? ` (${escHtml(t.motivo)})` : ""}</small></div>
          <button class="dash-btn" onclick="dashAbrirMia()">Abrir Mía</button>`,
         descartar: `data-tipo="coordinacion" data-id="${t.id}" data-nombre="${nom(t.nombre_paciente || t.telefono)}"` }));
+      // Coordinaciones en curso: enviadas por el doctor, el paciente todavía no tiene turno (no suman al contador)
+      (enCurso || []).forEach(t => {
+        const envio = t.created_at ? new Date(t.created_at).toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
+        const estado = t.respondio_at ? ["Respondió, sin turno todavía", "#1a3a4a", "#7fd1ff"] : ["Esperando respuesta", "#1f2c34", "#aebac1"];
+        items.push({ orden: 4, accion: false, tel: t.telefono, html:
+        `<span class="dash-badge" style="background:#2a2410;color:#e0c070">Coordinación en curso</span>
+         <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)}${t.familiar ? ` <small>(para ${escHtml(t.familiar)})</small>` : ""} <small>· ${escHtml(t.motivo || "turno")}${envio ? ` · enviada el ${envio}` : ""}</small></div>
+         <span class="dash-badge" style="background:${estado[1]};color:${estado[2]}">${estado[0]}</span>`,
+        descartar: `data-tipo="coordinacion" data-id="${t.id}" data-nombre="${nom(t.nombre_paciente || t.telefono)}"` });
+      });
       (pacs || []).filter(p => p.modo === "humano" && !_dashOculto(p)).forEach(p => items.push({ orden: 1, tel: p.telefono, html:
         `<span class="dash-badge" style="background:#4a1a1a;color:#ff8080">Esperando intervención</span>
          <div class="dash-nombre">${escHtml(p.nombre || p.telefono)}</div>`,

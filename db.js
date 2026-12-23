@@ -724,6 +724,24 @@ async function getPendingTasksNeedingReview(consultorio_id = 1) {
   return rows;
 }
 
+// Coordinaciones en curso: el doctor las envió y el paciente todavía no tiene turno (solo lectura, para el panel)
+async function getCoordinacionesEnCurso(consultorio_id = 1) {
+  if (!USE_DB) return [];
+  const { rows } = await pool.query(
+    `SELECT pt.id, pt.telefono, pt.motivo, pt.fecha_desde, pt.fecha_hasta, pt.duracion_min, pt.opciones, pt.status,
+            pt.created_by, pt.created_at, pt.updated_at,
+            p.nombre AS nombre_paciente, f.nombre AS familiar,
+            (SELECT MAX(m.ts) FROM messages m WHERE m.telefono = pt.telefono AND m.role = 'user' AND m.ts > pt.created_at) AS respondio_at
+     FROM pending_tasks pt
+     JOIN patients p ON p.telefono = pt.telefono
+     LEFT JOIN familiares f ON f.id = pt.familiar_id
+     WHERE p.consultorio_id = $1 AND pt.status IN ('preview','sent')
+     ORDER BY pt.created_at DESC`,
+    [consultorio_id]
+  );
+  return rows;
+}
+
 // ─── Registro de turnos ───────────────────────────────────────
 // Alta de un turno. Si ya existe (mismo evento de Calendar) no se toca.
 // conEvento=false se usa en la importación inicial, para no llenar las notificaciones del día.
@@ -1592,7 +1610,7 @@ async function deleteProfile(id) {
 module.exports = {
   initDB,
   // pending tasks
-  createPendingTask, getPendingTask, updatePendingTaskStatus, updatePendingTaskOpciones, getPendingTasksNeedingReview,
+  createPendingTask, getPendingTask, updatePendingTaskStatus, updatePendingTaskOpciones, getPendingTasksNeedingReview, getCoordinacionesEnCurso,
   // historial del equipo con Mía
   addAdminMiaLog, getAdminMiaLog, deletePatientCascade,
   // registro de turnos

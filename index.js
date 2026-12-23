@@ -2501,6 +2501,12 @@ app.get("/admin/pending-tasks", authMiddleware, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+app.get("/admin/coordinaciones-en-curso", authMiddleware, async (req, res) => {
+  try {
+    res.json(await db.getCoordinacionesEnCurso(consultorioDe(req)));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post("/admin/pending-tasks/:id/dismiss", authMiddleware, async (req, res) => {
   try {
     await db.updatePendingTaskStatus(req.params.id, "cancelled");
