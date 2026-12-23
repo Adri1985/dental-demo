@@ -382,7 +382,7 @@
       <div class="dash-card">
         <div class="dash-card-head">
           <div class="dash-card-title">⚠️ Requiere tu atención <span class="dash-count" id="dashAtencionCount" style="display:none"></span></div>
-          <div class="dash-card-sub">Turnos liberados para la lista de espera, alertas, chats esperando intervención y coordinaciones sin turno (las que Mía te consulta o llevan más de 4 horas)</div>
+          <div class="dash-card-sub">Turnos liberados para la lista de espera, alertas, chats esperando intervención y coordinaciones en curso o donde Mía te consulta</div>
         </div>
         <div class="dash-card-body" id="dashAtencion"><div class="dash-vacio">Cargando...</div></div>
         <div class="dash-card-foot"><button class="dash-link" onclick="setView('chats')">Ir a los chats →</button></div>
@@ -3398,11 +3398,11 @@
          <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)} <small>· no pudo en las fechas ofrecidas${t.motivo ? ` (${escHtml(t.motivo)})` : ""}</small></div>
          <button class="dash-btn" onclick="dashAbrirMia()">Abrir Mía</button>`,
         descartar: `data-tipo="coordinacion" data-id="${t.id}" data-nombre="${nom(t.nombre_paciente || t.telefono)}"` }));
-      // Coordinaciones en curso hace más de 4 horas sin turno (las más nuevas están en Novedades de hoy)
-      (enCurso || []).filter(_coordDemorada).forEach(t => {
-        const estado = _coordEstado(t);
-        items.push({ orden: 0.5, tel: t.telefono, html:
-        `<span class="dash-badge" style="background:#3a2a0a;color:#f5c842">Coordinación sin turno</span>
+      // Todas las coordinaciones en curso (enviadas, el paciente todavía no tiene turno); las de más de 4 horas, destacadas y primero
+      (enCurso || []).forEach(t => {
+        const estado = _coordEstado(t), demorada = _coordDemorada(t);
+        items.push({ orden: demorada ? 0.5 : 0.6, tel: t.telefono, html:
+        `<span class="dash-badge" style="${demorada ? "background:#3a2a0a;color:#f5c842" : "background:#2a2410;color:#e0c070"}">${demorada ? "Coordinación sin turno" : "Coordinación en curso"}</span>
          <div class="dash-nombre" style="white-space:normal">${escHtml(t.nombre_paciente || t.telefono)}${t.familiar ? ` <small>(para ${escHtml(t.familiar)})</small>` : ""} <small>· ${escHtml(t.motivo || "turno")} · enviada ${_haceCuanto(t.created_at)}</small></div>
          <span class="dash-badge" style="background:${estado[1]};color:${estado[2]}">${estado[0]}</span>`,
         descartar: `data-tipo="coordinacion" data-id="${t.id}" data-nombre="${nom(t.nombre_paciente || t.telefono)}"` });
