@@ -111,6 +111,7 @@
     .msg-sender { font-size:10px; color:#f59e0b; font-weight:600; margin-bottom:2px; padding-left:2px; }
     .msg-inner { max-width:70%; display:flex; flex-direction:column; }
     .msg-inner .msg-bubble { max-width:100%; }
+    .intervencion-banner { background:#f59e0b22; border-bottom:2px solid #f59e0b; padding:8px 14px; font-size:13px; font-weight:600; color:#f59e0b; text-align:center; flex-shrink:0; }
     .human-banner { background:#f59e0b18; border-top:2px solid #f59e0b; padding:7px 14px; font-size:12px; color:#f59e0b; display:flex; align-items:center; gap:6px; flex-shrink:0; }
     .manual-input-area { padding:8px 12px; border-top:1px solid #2a3942; display:flex; gap:8px; align-items:flex-end; flex-shrink:0; }
     .manual-input-area textarea { flex:1; background:#2a3942; border:1px solid #3a4952; border-radius:8px; padding:8px 10px; color:#e9edef; font-size:13px; outline:none; resize:none; font-family:inherit; max-height:120px; line-height:1.4; }
@@ -1301,17 +1302,18 @@
         <div class="convo-avatar">👤</div>
         <div style="flex:1;min-width:0">
           <div class="convo-name">${escHtml(patient.nombre)}</div>
-          <div class="convo-detail">${escHtml(patient.telefono)}${patient.dni ? ` · DNI ${patient.dni}` : ""}${patient.obra_social ? ` · ${patient.obra_social}` : ""} · <strong>${patient.modo === "humano" ? "⏸ Pausado" : "🤖 Bot activo"}</strong></div>
+          <div class="convo-detail">${escHtml(patient.telefono)}${patient.dni ? ` · DNI ${patient.dni}` : ""}${patient.obra_social ? ` · ${patient.obra_social}` : ""} · <strong>${patient.modo === "humano" ? "✋ En intervención" : "🤖 Bot activo"}</strong></div>
         </div>
         <div class="convo-actions">
           ${patient.en_alerta ? `<button class="btn-clear-alerta" onclick="clearAlerta('${telefono}')">⚠ Desactivar alerta</button>` : ""}
-          ${patient.modo === "bot" ? `<button class="btn btn-pause" onclick="pauseConvo('${telefono}')">Pausar</button>` : `<button class="btn btn-resume" onclick="resumeConvo('${telefono}')">Reanudar</button>`}
+          ${patient.modo === "bot" ? `<button class="btn btn-pause" onclick="pauseConvo('${telefono}')">Intervenir</button>` : `<button class="btn btn-resume" onclick="resumeConvo('${telefono}')">Reanudar</button>`}
           <button class="btn btn-clear" onclick="clearConvo('${telefono}')">Borrar</button>
         </div>
       </div>
+      ${patient.modo === "humano" ? `<div class="intervencion-banner">✋ Estás interviniendo esta conversación. Reanudá para devolver el control a Mía.</div>` : ""}
       <div class="messages-area" id="messagesArea">${renderMessages(messages)}</div>
       ${patient.modo === "humano" ? `
-      <div class="human-banner">⏸ Conversación pausada — modo manual activo</div>
+      <div class="human-banner">✋ Intervención activa — lo que escribas se envía como Mía</div>
       <div class="manual-input-area">
         <textarea id="manualMsg" rows="1" placeholder="Escribir como Mía..."
           onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendManualMessage('${telefono}')}"
